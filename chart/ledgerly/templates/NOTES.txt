@@ -1,0 +1,10 @@
+Ledgerly is deploying into namespace "{{ .Release.Namespace }}" with encryption.mode={{ .Values.encryption.mode }}.
+
+  kubectl -n {{ .Release.Namespace }} get pods -L app
+  kubectl -n {{ .Release.Namespace }} logs deploy/ledgerly-app -f
+
+API:
+{{- if eq .Values.app.service.type "NodePort" }}
+  http://localhost:{{ .Values.app.service.nodePort }}/customers
+{{- end }}
+  or: kubectl -n {{ .Release.Namespace }} port-forward svc/ledgerly-app 8085:{{ .Values.app.service.port }}  ->  http://localhost:8085/customers

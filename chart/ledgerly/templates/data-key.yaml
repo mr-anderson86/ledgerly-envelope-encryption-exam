@@ -1,0 +1,13 @@
+{{- if .Values.encryption.staticKey }}
+# The static data key (Part 2). Removed from the cluster as soon as staticKey is unset.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ledgerly-data-key
+  labels:
+    {{- include "ledgerly.labels" . | nindent 4 }}
+    app: ledgerly-app
+type: Opaque
+stringData:
+  DATA_KEY: {{ .Values.encryption.staticKey | quote }}
+{{- end }}

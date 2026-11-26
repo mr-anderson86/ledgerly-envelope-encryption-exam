@@ -1,0 +1,50 @@
+# Ledgerly Helm values.
+# All images are public and multi-arch (they run on Apple Silicon and Intel).
+
+images:
+  app: python:3.12-slim          # runs files/app.py
+  postgres: postgres:17-alpine
+imagePullPolicy: IfNotPresent
+
+# Python packages the app needs, installed by an init container into a shared emptyDir.
+# Pods need outbound access to PyPI the first time they start.
+pipPackages:
+  - "psycopg[binary]>=3.2,<4"
+  - "cryptography>=44,<50"
+
+app:
+  replicas: 1
+  writeIntervalSeconds: 5        # the app writes one new fake customer this often (0 = never)
+  service:
+    type: NodePort
+    port: 80
+    nodePort: 30085              # API at http://localhost:30085
+
+postgres:
+  database: ledgerly
+  user: ledgerly
+  password: ledgerly-db-pass     # yes, it's in Git. That is part of the story (Part 1).
+  storage: 1Gi
+
+encryption:
+  # none     - card numbers stored as plaintext                        (Part 1)
+  # static   - AES-256-GCM with one static key from a Kubernetes Secret (Part 2)
+  # envelope - per-row data keys wrapped by Vault Transit               (Part 3)
+  mode: none
+
+  # base64 of 32 random bytes:  openssl rand -base64 32
+  # Required when mode=static. Keep it set in envelope mode until every old row has been
+  # re-encrypted, then remove it (the Secret is deleted with it).
+  staticKey: ""
+
+  vault:
+    addr: http://vault.vault:8200
+    authPath: kubernetes         # where the Kubernetes auth method is mounted in Vault
+    role: ledgerly-app           # Vault role the app logs in with
+    transitMount: transit
+    transitKey: ledgerly-kek     # the KEK; it never leaves Vault
+    audience: vault              # audience of the projected ServiceAccount token sent to Vault
+
+resources:
+  requests: { cpu: 10m, memory: 64Mi }
+  limits: { memory: 256Mi }

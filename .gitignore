@@ -1,0 +1,8 @@
+.DS_Store
+*.tgz
+.idea/
+.vscode/
+.claude/
+plans/
+__pycache__/
+*.pyc

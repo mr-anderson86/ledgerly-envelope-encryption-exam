@@ -1,0 +1,9 @@
+{{- include "ledgerly.validate" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ledgerly-app-code
+  labels:
+    {{- include "ledgerly.labels" . | nindent 4 }}
+data:
+{{ (.Files.Glob "files/app.py").AsConfig | indent 2 }}

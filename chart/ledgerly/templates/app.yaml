@@ -1,0 +1,139 @@
+{{- $mode := .Values.encryption.mode }}
+{{- $v := .Values.encryption.vault }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ledgerly-app
+  labels:
+    {{- include "ledgerly.labels" . | nindent 4 }}
+    app: ledgerly-app
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledgerly-app
+  labels:
+    {{- include "ledgerly.labels" . | nindent 4 }}
+    app: ledgerly-app
+spec:
+  replicas: {{ .Values.app.replicas }}
+  selector:
+    matchLabels:
+      app: ledgerly-app
+  template:
+    metadata:
+      labels:
+        app: ledgerly-app
+      annotations:
+        # roll the pods whenever the code or the encryption settings change
+        checksum/code: {{ .Files.Get "files/app.py" | sha256sum | trunc 16 }}
+        checksum/encryption: {{ toJson .Values.encryption | sha256sum | trunc 16 }}
+    spec:
+      serviceAccountName: ledgerly-app
+      initContainers:
+        - name: deps
+          image: {{ .Values.images.app }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          command:
+            - sh
+            - -c
+            - >-
+              pip install --quiet --no-cache-dir --disable-pip-version-check --root-user-action=ignore
+              --target /deps{{ range .Values.pipPackages }} {{ squote . }}{{ end }}
+          volumeMounts:
+            - name: deps
+              mountPath: /deps
+      containers:
+        - name: app
+          image: {{ .Values.images.app }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          command: ["python", "-u", "/app/app.py", "serve"]
+          env:
+            - name: PYTHONPATH
+              value: /deps
+            - name: ENCRYPTION_MODE
+              value: {{ $mode | quote }}
+            - name: WRITE_INTERVAL_SECONDS
+              value: {{ .Values.app.writeIntervalSeconds | quote }}
+            - name: DB_HOST
+              value: ledgerly-postgres
+            - name: DB_NAME
+              valueFrom: { secretKeyRef: { name: ledgerly-db, key: POSTGRES_DB } }
+            - name: DB_USER
+              valueFrom: { secretKeyRef: { name: ledgerly-db, key: POSTGRES_USER } }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: ledgerly-db, key: POSTGRES_PASSWORD } }
+            {{- if .Values.encryption.staticKey }}
+            - name: DATA_KEY
+              valueFrom: { secretKeyRef: { name: ledgerly-data-key, key: DATA_KEY } }
+            {{- end }}
+            {{- if eq $mode "envelope" }}
+            - name: VAULT_ADDR
+              value: {{ $v.addr | quote }}
+            - name: VAULT_AUTH_PATH
+              value: {{ $v.authPath | quote }}
+            - name: VAULT_ROLE
+              value: {{ $v.role | quote }}
+            - name: VAULT_TRANSIT_MOUNT
+              value: {{ $v.transitMount | quote }}
+            - name: VAULT_TRANSIT_KEY
+              value: {{ $v.transitKey | quote }}
+            - name: VAULT_JWT_PATH
+              value: /var/run/secrets/vault/token
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          volumeMounts:
+            - name: code
+              mountPath: /app
+            - name: deps
+              mountPath: /deps
+            {{- if eq $mode "envelope" }}
+            - name: vault-token
+              mountPath: /var/run/secrets/vault
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: code
+          configMap:
+            name: ledgerly-app-code
+        - name: deps
+          emptyDir: {}
+        {{- if eq $mode "envelope" }}
+        # A short-lived ServiceAccount token minted for Vault only (audience "{{ $v.audience }}").
+        # Vault sends it to the Kubernetes TokenReview API to learn who the pod is.
+        - name: vault-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ $v.audience | quote }}
+                  expirationSeconds: 3600
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledgerly-app
+  labels:
+    {{- include "ledgerly.labels" . | nindent 4 }}
+    app: ledgerly-app
+spec:
+  type: {{ .Values.app.service.type }}
+  selector:
+    app: ledgerly-app
+  ports:
+    - name: http
+      port: {{ .Values.app.service.port }}
+      targetPort: http
+      {{- if eq .Values.app.service.type "NodePort" }}
+      nodePort: {{ .Values.app.service.nodePort }}
+      {{- end }}

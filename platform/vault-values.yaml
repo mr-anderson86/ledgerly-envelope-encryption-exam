@@ -1,0 +1,29 @@
+# HashiCorp Vault for the lab: a single server in DEV MODE.
+#
+# Dev mode means: in-memory storage, already initialised and unsealed, and a root token you choose.
+# It is perfect for learning the APIs and completely wrong for production. If the vault-0 pod
+# restarts, every key in it is gone (question W2 asks what that means for the data).
+#
+#   helm upgrade --install vault hashicorp/vault -n vault --create-namespace \
+#     --version "$VAULT_CHART_VERSION" -f platform/vault-values.yaml --wait
+server:
+  dev:
+    enabled: true
+    devRootToken: root          # lab only
+  # Lets Vault call the TokenReview API with its own ServiceAccount, which is how the
+  # Kubernetes auth method checks the tokens pods log in with.
+  authDelegator:
+    enabled: true
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 256Mi }
+
+# The sidecar injector and the CSI provider are other ways to hand secrets to pods.
+# Ledgerly calls the Vault API itself, so neither is needed.
+injector:
+  enabled: false
+csi:
+  enabled: false
+
+ui:
+  enabled: true                 # kubectl -n vault port-forward svc/vault 8200 -> http://localhost:8200 (token: root)
