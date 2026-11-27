@@ -21,13 +21,26 @@ backed by **HashiCorp Vault**, including key rotation. Then explain your decisio
 
 ```mermaid
 flowchart LR
-  U([You / curl]) -->|NodePort 30085| A[ledgerly-app<br/>Python]
-  A -->|SQL| P[(ledgerly-postgres<br/>customers table)]
-  A -. Part 3+ .->|datakey / decrypt| V[Vault<br/>Transit KEK]
-  I1[intruder-v1<br/>leaked DB password] -->|SQL every 10s| P
-  I2[intruder-v2<br/>reads every Secret] -->|SQL every 10s| P
+  U([You / curl]) -->|NodePort 30085| A
+
+  subgraph nsl ["namespace: ledgerly"]
+    A[ledgerly-app<br/>Python] -->|SQL| P[(ledgerly-postgres<br/>customers table)]
+  end
+
+  subgraph nsv ["namespace: vault (Part 3+)"]
+    V[vault-0<br/>Transit KEK]
+  end
+
+  subgraph nsi ["namespace: intruder"]
+    I1[intruder-v1<br/>leaked DB password]
+    I2[intruder-v2<br/>reads every Secret]
+  end
+
+  A -.->|datakey / decrypt| V
+  I1 -->|SQL every 10s| P
+  I2 -->|SQL every 10s| P
   I2 -->|list Secrets| K[Kubernetes API]
-  I2 -. Part 3+ tries .-> V
+  I2 -.->|login attempt| V
 ```
 
 | Workload | Namespace | Image | ServiceAccount | Notes |
