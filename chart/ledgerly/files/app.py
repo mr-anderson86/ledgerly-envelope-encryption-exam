@@ -18,6 +18,8 @@ Usage:
   python app.py reencrypt    rewrite every row that is not in the current mode
   python app.py rewrap       re-wrap every envelope DEK under the latest KEK version
                              (needs only transit/rewrap in Vault, never sees a DEK)
+  python app.py rekey A B    give envelope rows with id A..B a brand-new DEK: decrypt with the old
+                             DEK, encrypt again with a fresh one (needs datakey and decrypt)
 
 Dependencies: psycopg 3 and cryptography (installed by the pod's init container).
 """
@@ -322,6 +324,34 @@ def rewrap():
     return failed == 0
 
 
+def rekey(from_id, to_id):
+    """Replaces the DEK of every envelope row with id in [from_id, to_id].
+
+    Unlike rewrap, this changes the data key itself: the old DEK is unwrapped, the card is decrypted,
+    then encrypted again under a fresh DEK, and both card_number and dek_wrapped are replaced.
+    Use it when plaintext DEKs may have been exposed (rewrapping would keep the same DEK)."""
+    done = failed = 0
+    with db() as conn:
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM customers WHERE enc = 'envelope' AND id BETWEEN %s AND %s ORDER BY id",
+            (from_id, to_id)).fetchall()]
+    log(f"rekey: {len(ids)} envelope rows with id {from_id}..{to_id}")
+    for id_ in ids:
+        try:
+            with db() as conn:
+                stored, wrapped = conn.execute(
+                    "SELECT card_number, dek_wrapped FROM customers WHERE id = %s", (id_,)).fetchone()
+                new_stored, _, new_wrapped = encrypt_card(decrypt_card(stored, "envelope", wrapped), "envelope")
+                conn.execute("UPDATE customers SET card_number = %s, dek_wrapped = %s WHERE id = %s AND dek_wrapped = %s",
+                             (new_stored, new_wrapped, id_, wrapped))
+            done += 1
+        except Exception as e:
+            failed += 1
+            log(f"rekey: id={id_} failed: {e}")
+    log(f"rekey: done={done} failed={failed}")
+    return failed == 0
+
+
 # ---------------------------------------------------------------- HTTP API
 
 class Handler(BaseHTTPRequestHandler):
@@ -388,6 +418,10 @@ def main():
         sys.exit(0 if reencrypt() else 1)
     if cmd == "rewrap":
         sys.exit(0 if rewrap() else 1)
+    if cmd == "rekey":
+        if len(sys.argv) != 4:
+            sys.exit("usage: python app.py rekey FROM_ID TO_ID")
+        sys.exit(0 if rekey(int(sys.argv[2]), int(sys.argv[3])) else 1)
     if cmd != "serve":
         sys.exit(__doc__)
     log(f"ledgerly starting: mode={MODE}, writing one customer every {WRITE_INTERVAL:g}s, port {PORT}")

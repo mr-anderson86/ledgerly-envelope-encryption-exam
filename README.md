@@ -47,8 +47,9 @@ The sensitive field is `card_number`. How the app stores it depends on `encrypti
 | `envelope` | 3, 4 | AES-256-GCM with a **fresh data key (DEK) per row**. Vault Transit generates each DEK and wraps it with a key encryption key (**KEK**) that never leaves Vault. Only the wrapped DEK is stored, in column `dek_wrapped` |
 
 Every row records how it was written (column `enc`), so rows from earlier stages stay readable as long as their
-key is still around. The app also has two batch commands: `reencrypt` (rewrite rows that are not in the current
-mode) and `rewrap` (re-wrap every DEK under the newest KEK version).
+key is still around. The app also has three batch commands: `reencrypt` (rewrite rows that are not in the
+current mode), `rewrap` (re-wrap every DEK under the newest KEK version, same DEKs) and `rekey` (give a range of
+rows brand-new DEKs).
 
 API (`http://localhost:30085`):
 
@@ -313,7 +314,7 @@ the `ledgerly` namespace any more, without uninstalling the release. `tools/chec
 Compliance says: *"The KEK is rotated every year, and after a rotation no data may depend on the old key
 version."*
 
-### 4.1 Rotate the KEK (5 pts)
+### 4.1 Rotate the KEK (4 pts)
 
 ```bash
 vault write -f transit/keys/ledgerly-kek/rotate
@@ -325,7 +326,7 @@ curl -s 'localhost:30085/customers?limit=50' | grep -c '"error"'
 - **Q4.1** What changed for new rows, and for old rows? Why do the old rows still decrypt? Where is the KEK
   version recorded?
 
-### 4.2 Write the rewrap job (15 pts)
+### 4.2 Write the rewrap job (12 pts)
 
 Every DEK must end up wrapped by the newest KEK version. The app already has the logic
 (`python /app/app.py rewrap`). It calls Transit's `rewrap` endpoint, which unwraps and re-wraps **inside Vault**
@@ -346,7 +347,7 @@ The app's policy must **not** gain `rewrap`, and the job's policy must **not** g
   plaintext DEK or card number? Did any `card_number` value in Postgres change? What does that mean for the
   cost of rotation?
 
-### 4.3 Retire the old version (5 pts)
+### 4.3 Retire the old version (4 pts)
 
 ```bash
 vault write transit/keys/ledgerly-kek/config min_decryption_version=2
@@ -360,6 +361,33 @@ tools/check.sh
 - **Q4.4** Production has 10 million rows, and the live app uses the same Vault. How do you run the rewrap so it
   is safe (rate, batching, resumability, concurrent writes)? Roughly how long does it take at 1,000 rewraps per
   second? The app's `rewrap()` already handles one of these concerns; which one, and how?
+
+### 4.4 Rotate the DEKs of a compromised window (5 pts)
+
+Security reports that an attacker had a shell inside the `ledgerly-app` pod for about ten minutes. From there it
+could copy plaintext DEKs out of the process's memory, together with the ciphertext the app read from Postgres.
+Every row written during that window needs a **new DEK**, not just a new wrapping of the old one.
+
+Pick the window (the last ten minutes will do):
+
+```bash
+kubectl -n ledgerly exec ledgerly-postgres-0 -- psql -U ledgerly -Atc \
+  "select min(id), max(id) from customers where created_at > now() - interval '10 minutes'"
+```
+
+Save `card_number` and `dek_wrapped` of one row just inside the range and one just outside it
+(`/customers/raw`), then re-key the range:
+
+```bash
+kubectl -n ledgerly exec deploy/ledgerly-app -- python /app/app.py rekey <FROM_ID> <TO_ID>
+```
+
+Show the two rows before and after, and that `/customers` still decrypts both.
+
+- **Q4.5** Why don't the KEK rotation and the rewrap job from 4.1 to 4.3 fix this incident? Which columns changed
+  for the re-keyed row and which for the other one, and why? `rekey` runs with the app's identity: why can't
+  it run as `ledgerly-rewrap`? After the re-key, what is still exposed? Think about what the attacker already
+  copied, last night's database backup, and rows the app only *read* during the window.
 
 ---
 

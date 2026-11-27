@@ -52,6 +52,8 @@ Vault commands for the rewrap role (or point to `vault/setup-rewrap.sh`):
 
 **Q4.4**
 
+**Q4.5**
+
 ## Written questions
 
 **W1**
