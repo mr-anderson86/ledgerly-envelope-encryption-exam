@@ -8,8 +8,10 @@ set -uo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:30085}"
 pass=0; fail=0
-ok()   { echo "  PASS  $1"; pass=$((pass + 1)); }
-ko()   { echo "  FAIL  $1"; fail=$((fail + 1)); }
+# Colour PASS/FAIL only when writing to a terminal, so piped or saved output stays plain.
+if [ -t 1 ]; then GREEN=$'\033[32m'; RED=$'\033[31m'; RESET=$'\033[0m'; else GREEN=; RED=; RESET=; fi
+ok()   { echo "  ${GREEN}PASS${RESET}  $1"; pass=$((pass + 1)); }
+ko()   { echo "  ${RED}FAIL${RESET}  $1"; fail=$((fail + 1)); }
 skip() { echo "  SKIP  $1"; }
 vault() { kubectl -n vault exec vault-0 -- env VAULT_TOKEN=root vault "$@" 2>/dev/null; }
 # Ask the app pod itself (it has Python), so this script needs no jq on your laptop.
