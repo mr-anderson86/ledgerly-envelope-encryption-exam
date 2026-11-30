@@ -111,6 +111,32 @@ What this says about switching encryption on in a system that already holds data
   replicas and the WAL. In the live table, a Postgres `UPDATE` leaves the old row on disk as a dead tuple until
   `VACUUM`. Any card that was ever stored in plaintext should be treated as already compromised.
 
+**2.2 Clean up the old rows (evidence)**
+
+```bash
+kubectl -n ledgerly exec deploy/ledgerly-app -- python /app/app.py reencrypt
+```
+
+`/stats` right after it ran (the 272 `none` rows from Part 1 are gone):
+
+```json
+{
+  "mode": "static",
+  "rows": 317,
+  "by_enc": {
+    "static": 317
+  },
+  "by_kek_version": {},
+  "vault_calls_since_start": {}
+}
+```
+
+A later call, still all static as new rows keep arriving:
+
+```json
+{ "mode": "static", "rows": 473, "by_enc": { "static": 473 }, "by_kek_version": {}, "vault_calls_since_start": {} }
+```
+
 **Q2.2**
 
 ```
