@@ -14,7 +14,7 @@ pipPackages:
 
 app:
   replicas: 1
-  writeIntervalSeconds: 5        # the app writes one new fake customer this often (0 = never)
+  writeIntervalSeconds: 60       # the app writes one new fake customer this often (0 = never)
   service:
     type: NodePort
     port: 80
