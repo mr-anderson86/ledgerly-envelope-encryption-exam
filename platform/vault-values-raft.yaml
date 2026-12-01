@@ -1,0 +1,48 @@
+# HashiCorp Vault for the lab: a single server with INTEGRATED STORAGE (Raft) on a PVC (bonus B4).
+#
+# Unlike dev mode (platform/vault-values.yaml), everything Vault stores, including the Transit KEK,
+# is written to /vault/data on a PersistentVolume, so it survives pod and Rancher Desktop restarts.
+# The price: Vault starts SEALED. It needs a one-time `vault operator init`, and an unseal after
+# every restart (vault/unseal.sh).
+#
+#   helm upgrade --install vault hashicorp/vault -n vault --create-namespace \
+#     --version "$VAULT_CHART_VERSION" -f platform/vault-values-raft.yaml
+#
+# No --wait: a sealed Vault pod is never Ready (the readiness probe is `vault status`), so helm would
+# wait until it times out. Init and unseal it first, then it turns 1/1 Ready.
+server:
+  dev:
+    enabled: false
+  # The chart only runs Raft in "HA" mode. One replica is enough for a laptop; production runs 3 or 5
+  # so the cluster keeps quorum when a node is lost.
+  ha:
+    enabled: true
+    replicas: 1
+    raft:
+      enabled: true
+      setNodeId: true             # node_id = pod name, stable across restarts
+      # The chart's default Raft config: TCP listener without TLS (lab only: production terminates
+      # TLS here), Raft data in /vault/data, and Kubernetes service registration for the active/
+      # sealed pod labels.
+  dataStorage:
+    enabled: true
+    size: 1Gi                     # default storage class (local-path on Rancher Desktop / k3s)
+    mountPath: /vault/data
+  # Lets Vault call the TokenReview API with its own ServiceAccount, which is how the
+  # Kubernetes auth method checks the tokens pods log in with.
+  authDelegator:
+    enabled: true
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 256Mi }
+
+# The sidecar injector and the CSI provider are other ways to hand secrets to pods.
+# Ledgerly calls the Vault API itself, so neither is needed.
+injector:
+  enabled: false
+csi:
+  enabled: false
+
+ui:
+  enabled: true                   # http://localhost:<nodePort>  (kubectl -n vault get svc vault-ui)
+  serviceType: NodePort
