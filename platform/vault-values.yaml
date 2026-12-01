@@ -27,3 +27,4 @@ csi:
 
 ui:
   enabled: true                 # kubectl -n vault port-forward svc/vault 8200 -> http://localhost:8200 (token: root)
+  serviceType: NodePort
