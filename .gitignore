@@ -6,4 +6,5 @@
 plans/
 __pycache__/
 *.pyc
-vault/
+*.bkp
+*.tmp
