@@ -137,6 +137,10 @@ A later call, still all static as new rows keep arriving:
 { "mode": "static", "rows": 473, "by_enc": { "static": 473 }, "by_kek_version": {}, "vault_calls_since_start": {} }
 ```
 
+Found later, in 3.5: "all static" was true by label only. Rows 272, 274 and 276 had been written under an
+earlier static key (Helm revision v5), so they could not be decrypted with the current one. `reencrypt` skipped
+them because they were already `static`. See Q3.3.
+
 **Q2.2**
 
 ```
@@ -257,15 +261,553 @@ KEK only re-wraps the small DEKs inside Vault without touching `card_number`, an
 
 ## Part 3 - Envelope encryption
 
+**3.1 Install Vault (evidence).** Vault runs with integrated Raft storage on a PVC instead of dev mode (bonus
+B4): [platform/vault-values-raft.yaml](platform/vault-values-raft.yaml), chart `hashicorp/vault` 0.35.0
+(the latest stable chart at install time, Vault 2.2.2). It was initialised once with 1 key share and a
+threshold of 1. The init output (unseal key and initial root token) is kept outside the repo, mode 600.
+[vault/unseal.sh](vault/unseal.sh) unseals Vault after every restart. A token with the ID `root` was created
+so that the README's `vault()` helper and `tools/check.sh` work unchanged.
+
+```bash
+helm upgrade --install vault hashicorp/vault -n vault --create-namespace \
+  --version 0.35.0 -f platform/vault-values-raft.yaml          # no --wait: a sealed pod is never Ready
+(umask 077; kubectl -n vault exec vault-0 -- vault operator init \
+  -key-shares=1 -key-threshold=1 -format=json > ~/.ledgerly-vault-init.json)
+vault/unseal.sh
+jq -r .root_token ~/.ledgerly-vault-init.json | kubectl -n vault exec -i vault-0 -- \
+  sh -c 'read -r t; VAULT_TOKEN=$t vault token create -id=root -policy=root -orphan -display-name=lab-root'
+```
+
+```
+$ vault status
+Seal Type               shamir
+Initialized             true
+Sealed                  false
+Total Shares            1
+Threshold               1
+Version                 2.2.2
+Storage Type            raft
+HA Enabled              true
+HA Cluster              https://vault-0.vault-internal:8201
+HA Mode                 active
+```
+
+**3.2 Create the KEK (evidence)**
+
+```bash
+vault secrets enable transit
+vault write -f transit/keys/ledgerly-kek
+```
+
+```
+$ vault read transit/keys/ledgerly-kek
+Key                       Value
+---                       -----
+allow_plaintext_backup    false
+auto_rotate_period        0s
+deletion_allowed          false
+derived                   false
+exportable                false
+imported_key              false
+key_usages                [aead-encryption]
+keys                      map[1:1796212079]
+latest_version            1
+latest_version_type       aes256-gcm96
+min_available_version     0
+min_decryption_version    1
+min_encryption_version    0
+name                      ledgerly-kek
+supports_decryption       true
+supports_derivation       true
+supports_encryption       true
+supports_signing          false
+type                      aes256-gcm96
+```
+
+This output was taken after deleting the `vault-0` pod and unsealing it again. The key was created at
+`1796212079` = 2026-12-02 11:47:59 UTC, and the new `vault-0` pod started at 11:48:42. The KEK survived the
+restart, which dev mode would have lost (B4).
+
+**3.3 Kubernetes auth, policy and role (evidence)**
+
+```
+$ vault auth enable kubernetes
+Success! Enabled kubernetes auth method at: kubernetes/
+$ vault write auth/kubernetes/config kubernetes_host="https://kubernetes.default.svc:443"
+Success! Data written to: auth/kubernetes/config
+$ vault policy write ledgerly-app - < vault/policies/ledgerly-app.hcl
+Success! Uploaded policy: ledgerly-app
+$ vault write auth/kubernetes/role/ledgerly-app bound_service_account_names=ledgerly-app \
+    bound_service_account_namespaces=ledgerly audience=vault token_policies=ledgerly-app token_ttl=1h
+Success! Data written to: auth/kubernetes/role/ledgerly-app
+```
+
+Read back:
+
+```
+$ vault read auth/kubernetes/role/ledgerly-app
+audience                                    vault
+bound_service_account_names                 [ledgerly-app]
+bound_service_account_namespaces            [ledgerly]
+token_policies                              [ledgerly-app]
+token_ttl                                   1h
+```
+
+`token_reviewer_jwt` is not set, so Vault calls TokenReview with its own ServiceAccount, which
+`server.authDelegator.enabled: true` binds to `system:auth-delegator`.
+
+**3.4 Switch to envelope mode (evidence)**
+
+```bash
+export DATA_KEY=$(cat ~/.ledgerly-data-key)
+helm upgrade ledgerly ./chart/ledgerly -n ledgerly \
+  --set encryption.mode=envelope --set encryption.staticKey="$DATA_KEY"      # revision 7
+```
+
+```
+[12:28:16] ledgerly starting: mode=envelope, writing one customer every 60s, port 8080
+[12:28:16] logged in to Vault as role 'ledgerly-app', token valid 3600s, policies ['default', 'ledgerly-app']
+[12:28:16] wrote customer id=811 enc=envelope kek=v1
+[12:29:16] wrote customer id=813 enc=envelope kek=v1
+```
+
+Raw and decrypted views of the two newest rows:
+
+```
+$ curl -s 'localhost:30085/customers/raw?limit=2'
+{"id": 813, "enc": "envelope", "card_number": "RdgF3Up5CEHgHE1vuKgAQaZ7MEn36EhqMd+w1ywsXKE0MvtM+QkAqooxPkwJXRg=",
+ "dek_wrapped": "vault:v1:/Sl8fvKY8zDwnNDrVFj1Y6BVzZO6j8gaE01uKPaqn/hN0jol+DWaLe3wyIpC6I41rVwgs2K121MoDk2O"}
+{"id": 812, "enc": "static", "card_number": "cxji69aM84SFI8iX1cLNxz3YhV2Wfc61Pr2uRWRAztP4TbbB1EYvN2CSG8SDDTE=",
+ "dek_wrapped": null}
+$ curl -s 'localhost:30085/customers?limit=2'
+{"id": 813, "enc": "envelope", "kek_version": "v1", "card_number": "4000 1827 4943 0259"}
+{"id": 812, "enc": "static", "kek_version": null, "card_number": "4000 2042 2212 7136"}
+$ curl -s localhost:30085/stats
+{"mode": "envelope", "rows": 813, "by_enc": {"envelope": 2, "static": 811}, "by_kek_version": {"v1": 2},
+ "vault_calls_since_start": {"datakey": 2, "decrypt": 1}}
+```
+
+The rollout overlap from Part 2 happened again. The new pod wrote row 811 (envelope) at 12:28:16, but the old
+pod ignores SIGTERM and kept writing until it was killed at the end of its 30 s grace period. It wrote row 812
+as `static` at 12:28:46:
+
+```
+810 12:27:46 static     (old pod)
+811 12:28:16 envelope   (new pod)
+812 12:28:46 static     (old pod, 30 s after the switch)
+813 12:29:16 envelope
+```
+
+That is harmless here, because `reencrypt` in 3.5 converts it. The fix would be a SIGTERM handler that stops the
+writer.
+
+**3.5 Migrate, then drop the static key (evidence)**
+
+```
+$ kubectl -n ledgerly exec deploy/ledgerly-app -- python /app/app.py reencrypt
+[12:53:51] reencrypt: 811 rows are not 'envelope' yet
+[12:53:53] reencrypt: id=272 failed:
+[12:53:53] reencrypt: id=274 failed:
+[12:53:53] reencrypt: id=276 failed:
+[12:53:56] reencrypt: done=808 failed=3
+```
+
+The three failures were rows written under an older static key, and they were recovered with that key from Helm
+revision v5 (details and evidence in Q3.3):
+
+```
+[12:57:45] reencrypt: 3 rows are not 'envelope' yet
+[12:57:45] reencrypt: done=3 failed=0
+
+$ curl -s localhost:30085/stats
+{"mode": "envelope", "rows": 841, "by_enc": {"envelope": 841}, "by_kek_version": {"v1": 841},
+ "vault_calls_since_start": {"datakey": 30, "decrypt": 1}}
+```
+
+`/stats` counts labels, so every row was also decrypted through Vault: `decrypted 843 failed 0`.
+`vault_calls_since_start` counts only the web server process. The `reencrypt` runs were separate processes
+(`kubectl exec`), with their own counters and their own Vault logins.
+
+Then the key was dropped (revision 8) and the Helm revisions that still held it were deleted (Q3.3):
+
+```
+$ helm upgrade ledgerly ./chart/ledgerly -n ledgerly --set encryption.mode=envelope
+REVISION: 8
+$ kubectl -n ledgerly delete secret sh.helm.release.v1.ledgerly.v5 sh.helm.release.v1.ledgerly.v6 sh.helm.release.v1.ledgerly.v7
+$ kubectl -n ledgerly get secrets
+NAME                             TYPE                 DATA
+ledgerly-db                      Opaque               3
+sh.helm.release.v1.ledgerly.v1   helm.sh/release.v1   1
+sh.helm.release.v1.ledgerly.v2   helm.sh/release.v1   1
+sh.helm.release.v1.ledgerly.v3   helm.sh/release.v1   1
+sh.helm.release.v1.ledgerly.v4   helm.sh/release.v1   1
+sh.helm.release.v1.ledgerly.v8   helm.sh/release.v1   1
+
+$ kubectl -n intruder logs deploy/intruder-v1 --tail=1
+[13:01:36] stolen  id=845 Lior Levi <lior.levi43@example.com> card=1zyREcoAo61wIC7QDfF/LivSXJzogU3XDwsOHV+ccbcs...  (unreadable)
+$ kubectl -n intruder logs deploy/intruder-v2 --since=30s
+[13:16:38] looted 6 secrets in 'ledgerly': ['ledgerly-db', 'sh.helm.release.v1.ledgerly.v1', ..., 'sh.helm.release.v1.ledgerly.v8']  keys: ['POSTGRES_DB', 'POSTGRES_PASSWORD', 'POSTGRES_USER']
+[13:16:38] stolen  id=860 Maya Golan <maya.golan80@example.com> card=GkWgn6v1pxc+Wgiw7VuumwOa... dek=vault:v1:wBTfKs6UD/PDytq...  Vault said HTTP 403: {"errors":["invalid audience (aud) claim: audience claim does not match any expected audience"]}
+```
+
+`tools/check.sh` at the end of Part 3. Every Part 1–3 check passes, and the three failures are Part 4 (KEK
+rotation and the rewrap role):
+
+```
+== App
+  PASS  app reachable at http://localhost:30085
+  PASS  app runs in envelope mode
+  PASS  all 861 rows are envelope-encrypted
+  PASS  every DEK is wrapped by the same KEK version (v1)
+  PASS  the app decrypts the newest 500 rows without errors
+  PASS  static key Secret is gone
+  PASS  no Helm release revision still holds the static key
+== Vault
+  FAIL  KEK latest_version=1, expected >= 2
+  PASS  min_decryption_version=1 retires older versions
+  PASS  rows use the latest KEK version
+  PASS  role ledgerly-app requires audience 'vault'
+  PASS  policy ledgerly-app: datakey/decrypt only
+  FAIL  Vault role ledgerly-rewrap not found
+  FAIL  policy ledgerly-rewrap missing, or grants decrypt, datakey or a wildcard
+== Intruders (last 40 s of logs)
+  PASS  intruder-v1 reads rows but gets ciphertext only
+  PASS  intruder-v2 reads rows but gets ciphertext only
+
+Result: 13 passed, 3 failed
+```
+
 **Q3.1**
+
+**Who holds which key:**
+
+| Key | Where it lives |
+|---|---|
+| KEK `ledgerly-kek` | Plaintext only in the memory of the unsealed Vault process. At rest it is in Vault's Raft storage on its PVC, encrypted by Vault's barrier. It never leaves Vault through the API (`exportable=false`, `allow_plaintext_backup=false`). |
+| Plaintext DEK | A new one per row. It exists briefly in Vault's memory when generated or unwrapped, crosses the network in the Vault response, and sits in the app's memory while it encrypts or decrypts one card. It is never stored. |
+| Wrapped DEK `vault:v1:...` | In Postgres (`dek_wrapped`) next to the row. It is useless without Vault. The `v1` tells Vault which KEK version to unwrap with. |
+| SA token (`aud: vault`) | Projected into the app pod at `/var/run/secrets/vault/token`. It is sent once, at login. |
+| Vault token | Issued at login (policy `ledgerly-app`, TTL 1 h) and cached in the app's memory. It is sent on every Transit call. |
+
+**Step 0, login (once per token TTL).** The app sends `POST auth/kubernetes/login` with its role and SA token.
+Vault checks the token with the Kubernetes TokenReview API (allowed by `authDelegator`), then checks the role
+bindings (audience `vault`, SA `ledgerly-app`, namespace `ledgerly`). It returns a Vault token, and every later
+call uses that token (`X-Vault-Token`), not the SA token.
+
+**One write:**
+
+1. The app sends `POST transit/datakey/plaintext/ledgerly-kek`. No card data goes to Vault.
+2. Vault generates a random 256-bit DEK, wraps it with the KEK, and returns both: `plaintext` (the DEK, base64)
+   and `ciphertext` (the wrapped DEK, `vault:v1:...`).
+3. The app encrypts the card itself with AES-256-GCM under the DEK and a random nonce. Vault never sees the
+   card.
+4. The app sends `INSERT` with `card_number = base64(nonce‖ciphertext‖tag)`, `enc = 'envelope'`,
+   `dek_wrapped = 'vault:v1:...'`. Name and email are stored in plaintext; only the card is encrypted.
+5. `del dek` drops the app's reference to the plaintext DEK. The wrapped DEK is kept, in the row.
+
+**One read (`GET /customers`), for each row:**
+
+1. `SELECT card_number, enc, dek_wrapped`.
+2. `POST transit/decrypt/ledgerly-kek` with only the wrapped DEK. The card ciphertext never goes to Vault.
+3. Vault unwraps it with KEK v1 and returns only the plaintext DEK.
+4. The app decrypts the card with AES-GCM (the tag check also catches tampering) and returns it to the HTTP
+   client in plaintext.
+
+Ledgerly does not cache DEKs: every write costs one `datakey` call, and every envelope row read costs one
+`decrypt` call.
+
+**What crosses the network:**
+
+| Link | What travels | Protected in this lab? |
+|---|---|---|
+| app → Vault | SA token (at login), Vault token, wrapped DEKs | No: `VAULT_ADDR=http://...`, the listener has `tls_disable = 1` |
+| Vault → app | Vault token (at login), **plaintext DEKs** (both `datakey` and `decrypt` responses) | No: anyone who can sniff pod traffic or is root on the node sees DEKs and tokens |
+| app ↔ Postgres | Card ciphertext, wrapped DEK, plaintext name and email, DB credentials | No TLS configured |
+| client ↔ app | Plaintext card numbers (`/customers`) | No: plain HTTP on the NodePort |
+
+In production all of these need TLS: Vault's listener with a CA the app verifies, `sslmode=verify-full` to
+Postgres, and mTLS inside the cluster (for example a service mesh).
+
+**Where the plaintext DEK exists, and for how long.** It exists in Vault's memory while Vault generates or
+unwraps it, on the wire in the HTTP response, and in the app process (the parsed JSON response and the
+`bytes` object). It is used for milliseconds per row. On a write, `del dek` removes one reference. On a read,
+the unwrapped key goes straight into `unseal()` and is freed when that returns. But Python neither zeroes
+memory nor controls when it is reused, so the bytes stay on the heap until they are overwritten. Until then
+they could leak through a core dump, swap, or `/proc/<pid>/mem` (root on the node, or `exec` into the pod).
+The DEK is never written to disk, the database or the logs.
 
 **Q3.2**
 
+intruder v2 still loots every Secret in `ledgerly` and still recovers `DATA_KEY` (from the live
+`ledgerly-data-key` Secret and from Helm revisions v5–v7). But for the newest row, which is now envelope
+encrypted, it can't unwrap the DEK. Vault refuses its login:
+
+```
+[12:37:23] DATA_KEY recovered from Helm release history: ['sh.helm.release.v1.ledgerly.v5', 'sh.helm.release.v1.ledgerly.v6', 'sh.helm.release.v1.ledgerly.v7']
+[12:37:23] stolen  id=821 Shira Azoulay <shira.azoulay1@example.com> card=UPYvVkwhZ7G3T9PBzRbQghy/... dek=vault:v1:vW8ytbwKyx2Ghh9...  Vault said HTTP 403: {"errors":["invalid audience (aud) claim: audience claim does not match any expected audience"]}
+```
+
+**Why Vault refuses it.** intruder v2 logs in as role `ledgerly-app` with its auto-mounted ServiceAccount token
+(`/var/run/secrets/kubernetes.io/serviceaccount/token`). That token is minted for the Kubernetes API server: its
+`aud` claim is the API server's audience, not `vault`. The app instead uses a projected token at
+`/var/run/secrets/vault/token`, minted with `aud: vault`. Vault checks the audience first, so it rejects the
+token before it even looks at who the caller is. Without a Vault token, intruder v2 cannot call
+`transit/decrypt`. The KEK never leaves Vault (`exportable=false`), so the DEK stays wrapped and the card stays
+ciphertext.
+
+**Two role settings, each enough on its own:**
+
+1. **`audience=vault`.** This is the check that fired. A token minted for one audience can't be replayed
+   against another: a stolen API-server token can't log in to Vault, and the app's `aud: vault` token is rejected
+   by the API server.
+2. **`bound_service_account_names=ledgerly-app` + `bound_service_account_namespaces=ledgerly`.** Even with a
+   token minted for `aud: vault`, TokenReview says the caller is `system:serviceaccount:intruder:telemetry-agent`.
+   Neither the name nor the namespace matches. This is the identity check, and it matters because the audience
+   alone is weak: anyone who controls a pod spec can project an `aud: vault` token for their own ServiceAccount.
+
+**What intruder v2 can still read.** The 811 rows written before the switch are still `static`, and intruder v2
+has both what it needs for them: `DATA_KEY` (from the Secret and the Helm history) and `POSTGRES_PASSWORD` (from
+`ledgerly-db`). Its log only shows its attempt on the newest row, but it could decrypt every static card. Names
+and emails are plaintext in every row anyway. intruder v1 still prints `(unreadable)`: it has the DB password, but
+no key and no way into Vault. Both gaps close in 3.5, when the static rows are re-encrypted and the key is removed.
+
 **Q3.3**
+
+**Why the app still needed `DATA_KEY`.** After the switch to envelope mode (3.4), 811 rows were still `static`.
+The app picks the decryption method per row from `enc`. So it needed `DATA_KEY` to serve those rows on
+`/customers`, and `reencrypt` needed it to decrypt each static row before re-encrypting it under a fresh DEK.
+
+It also has to be the *right* key. `reencrypt` failed on three rows:
+
+```
+[12:53:51] reencrypt: 811 rows are not 'envelope' yet
+[12:53:53] reencrypt: id=272 failed:
+[12:53:53] reencrypt: id=274 failed:
+[12:53:53] reencrypt: id=276 failed:
+[12:53:56] reencrypt: done=808 failed=3
+```
+
+The empty message is `InvalidTag`: the GCM tag check failed. Comparing SHA-256 fingerprints of the keys (no
+key printed) showed that Helm revision v5 had a different static key from v6, v7 and the current Secret:
+
+| Source | Key fingerprint |
+|---|---|
+| `~/.ledgerly-data-key`, Secret `ledgerly-data-key` | `625a0c…` |
+| Helm v5 (Nov 30, 19:53:23 UTC) | `e6424d…` |
+| Helm v6 (39 s later), v7 | `625a0c…` |
+
+The key was regenerated between two upgrades 39 seconds apart, and the v5 pods wrote rows 272, 274 and 276
+with the first key. Part 2's `reencrypt` skipped them because they were already `static`, so they had been
+undecryptable since Nov 30. That is Q2.5's "nothing records which key a row used", in real life. Helm v5 was
+the only copy of that key left. A read-only test confirmed it opened all three rows, and a one-off `reencrypt`
+with that key fixed them (the key was passed on stdin, so it never appeared in argv):
+
+```
+$ kubectl -n ledgerly get secret sh.helm.release.v1.ledgerly.v5 -o jsonpath='{.data.release}' \
+    | base64 -d | base64 -d | gunzip \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["encryption"]["staticKey"])' \
+    | kubectl -n ledgerly exec -i deploy/ledgerly-app -c app -- \
+        sh -c 'read -r DATA_KEY; export DATA_KEY; python /app/app.py reencrypt'
+[12:57:45] reencrypt: 3 rows are not 'envelope' yet
+[12:57:45] reencrypt: done=3 failed=0
+```
+
+Lesson: don't destroy an old key until every row has been verified as decryptable without it. `/stats`
+counts labels, and a label is not proof. After the migration every row was decrypted through Vault:
+`decrypted 843 failed 0`.
+
+**If `DATA_KEY` had been dropped before `reencrypt`.** `reencrypt` would have failed on all 811 rows
+(`static key not configured (no DATA_KEY)`), and `/customers` would have returned an `error` for every static
+row. If no other copy of the key existed, those cards would be lost for good: accidental crypto-shredding. Here
+copies happened to exist (the operator's laptop and, ironically, Helm history).
+
+**Where intruder v2 still found the key after the upgrade, and why.** The upgrade without `staticKey` deleted
+the `ledgerly-data-key` Secret, but intruder v2 kept recovering the key:
+
+```
+[13:02:16] looted 9 secrets in 'ledgerly': ['ledgerly-db', 'sh.helm.release.v1.ledgerly.v1', ..., 'sh.helm.release.v1.ledgerly.v8']  keys: ['DATA_KEY', 'POSTGRES_DB', 'POSTGRES_PASSWORD', 'POSTGRES_USER']
+[13:02:16] DATA_KEY recovered from Helm release history: ['sh.helm.release.v1.ledgerly.v5', 'sh.helm.release.v1.ledgerly.v6', 'sh.helm.release.v1.ledgerly.v7']
+```
+
+Helm stores every revision as a Secret (`sh.helm.release.v1.<release>.v<N>`) so it can roll back and show
+history. Each one holds the user-supplied values (`config`, so the `--set encryption.staticKey=...`) and the
+rendered `manifest` (which includes the whole `ledgerly-data-key` Secret). That is base64 of gzipped JSON, not
+encryption, and it lives in the same namespace that intruder v2 can read.
+
+**How I got rid of it.** I deleted the three revisions that held the key, keeping v1–v4 (mode `none`, no key)
+and v8 (the deployed revision, which Helm needs). Editing the revisions to strip the key would have meant
+changing both `config` and `manifest`, falsifying the release record, and leaving revisions whose rollback
+gives a broken static-mode app. Rolling back to v5–v7 would put the app back in static mode, so those revisions
+had no value to keep.
+
+```
+$ kubectl -n ledgerly delete secret sh.helm.release.v1.ledgerly.v5 sh.helm.release.v1.ledgerly.v6 sh.helm.release.v1.ledgerly.v7
+$ helm -n ledgerly history ledgerly
+REVISION  UPDATED                   STATUS      CHART           APP VERSION  DESCRIPTION
+1         Mon Nov 30 15:53:08 2026  superseded  ledgerly-0.1.0  1.0.0        Install complete
+2         Mon Nov 30 15:58:33 2026  superseded  ledgerly-0.1.0  1.0.0        Upgrade complete
+3         Mon Nov 30 16:07:10 2026  superseded  ledgerly-0.1.0  1.0.0        Upgrade complete
+4         Mon Nov 30 16:36:21 2026  superseded  ledgerly-0.1.0  1.0.0        Upgrade complete
+8         Wed Dec  2 15:01:34 2026  deployed    ledgerly-0.1.0  1.0.0        Upgrade complete
+
+[13:16:38] looted 6 secrets in 'ledgerly': ['ledgerly-db', 'sh.helm.release.v1.ledgerly.v1', ..., 'sh.helm.release.v1.ledgerly.v8']  keys: ['POSTGRES_DB', 'POSTGRES_PASSWORD', 'POSTGRES_USER']
+[13:16:38] stolen  id=860 Maya Golan <maya.golan80@example.com> card=GkWgn6v1pxc+Wgiw7VuumwOa... dek=vault:v1:wBTfKs6UD/PDytq...  Vault said HTTP 403: {"errors":["invalid audience (aud) claim: audience claim does not match any expected audience"]}
+```
+
+`helm upgrade --history-max 2` would have pruned them too, along with the harmless v1–v4.
+
+**The lasting fix.** Deleting the revisions cleaned up this leak. It does not stop the next one. The lasting fix
+is **never pass secrets as Helm values**, because anything in `--set` or `values.yaml` is copied into every
+revision.
+
+- Best: have no secret at all. Envelope mode did that: the app now has an identity in Vault, not a key.
+- When a secret is unavoidable (the DB password, for example), create it outside Helm with the External Secrets
+  Operator, the Vault Secrets Operator or the Vault CSI provider. The chart only references it
+  (`existingSecret`).
+- `--history-max` shortens how long a leak lives, but it does not prevent one. SOPS and Sealed Secrets keep
+  secrets encrypted in Git, but decrypting them into `--set` at deploy time puts them right back into history.
+- Least-privilege RBAC, so a telemetry agent can't read Secrets in the first place.
+
+**What the leaked key can still decrypt.** The attacker already has it, and rotation doesn't undo a leak
+(Q2.5). Two static keys leaked: `e6424d…` (rows 272, 274 and 276) and `625a0c…` (every other row that was ever
+static). They open every copy of the data made before the migration:
+
+- DB backups, `pg_dump`s, and PVC or volume snapshots taken before the `reencrypt`.
+- WAL archives and replicas: point-in-time recovery can rebuild the table as it was before the migration.
+- The live database itself. A Postgres `UPDATE` writes a new row version and leaves the old one (static
+  ciphertext) as a dead tuple in the table files until `VACUUM` frees the space and it is reused. `VACUUM FULL`
+  rewrites the table.
+- Everything already exfiltrated. intruder v2 had the key and the DB password for about two days, so those card
+  numbers should be treated as compromised (for real cards: notify the issuers and reissue).
+
+Copies of the key also remain: `~/.ledgerly-data-key` on the operator's laptop, and the k3s datastore
+(`state.db`, where kine keeps old revisions of deleted Secrets until compaction) and any backup of it. Keeping
+the key opens old backups. Destroying it crypto-shreds them. That is a retention decision, not a default.
 
 **Q3.4**
 
+Envelope encryption protects data at rest. But the app has to be able to decrypt, so intruder v3 doesn't
+attack the crypto. It borrows the app's ability to decrypt.
+
+**Attack 1: just ask the app's API.** `GET /customers` has no authentication, returns full plaintext card
+numbers, and takes `?limit=500`. Any pod in any namespace can call `http://ledgerly-app.ledgerly/customers`, and
+the NodePort exposes it outside the cluster too. intruder v1's pod could dump every card in a loop, with no
+key and no Vault access needed. The app decrypts everything for it.
+
+Controls that close it:
+
+- **Authentication:** OIDC/JWT from an identity provider for users, mTLS or service identity for services. It
+  can live in the app or in front of it (an API gateway, a service mesh `AuthorizationPolicy`).
+- **Authorization and masking:** most callers should never see a full card number. Return `**** **** **** 0259`
+  by default and reveal the full number only for specific authorized operations (PCI DSS requires card numbers
+  to be masked when displayed). Whatever the API returns is what leaks.
+- **NetworkPolicy:** allow ingress to `ledgerly-app` only from the ingress controller or specific namespaces,
+  not from any pod in the cluster.
+- **Rate limits and audit:** cap the page size and request rate, log who read which records, and alert on bulk
+  reads.
+
+**Attack 2: become the app in Vault's eyes.** Vault trusts any valid `aud: vault` token for SA `ledgerly-app`
+in namespace `ledgerly`. An attacker with a little more RBAC can get one without touching the real pod:
+
+- **`create` on pods** (or on any workload that creates them: Deployments, Jobs, CronJobs) in `ledgerly`.
+  Kubernetes doesn't check which ServiceAccount a pod uses, so whoever can create pods in a namespace can run
+  as any SA in it. The attacker copies the projected `vault-token` volume from the chart (`audience: vault`)
+  into their own pod.
+- **`create` on `serviceaccounts/token`** for `ledgerly-app`: `kubectl -n ledgerly create token ledgerly-app
+  --audience vault`. No pod is needed, and it is quieter.
+- **`pods/exec`** (or `pods/ephemeralcontainers`) on the real app pod: read `/var/run/secrets/vault/token`, or
+  just `curl localhost:8080/customers` (attack 1 from the inside). The env also holds `DB_PASSWORD`, and the
+  process memory holds recent plaintext DEKs and cards.
+
+With the token, the attacker logs in to Vault as `ledgerly-app` and reads `card_number` and `dek_wrapped` from
+Postgres, with the DB password looted from the `ledgerly-db` Secret as intruder v2 already does. Then they call
+`transit/decrypt` for each wrapped DEK and decrypt the cards locally. The audience and SA checks pass: to Vault,
+the attacker is the app.
+
+Controls that close it:
+
+- **RBAC (the main fix):** only the deployment pipeline may create pods or workloads in `ledgerly`. Nobody gets
+  `serviceaccounts/token` for `ledgerly-app`, `pods/exec`, `pods/ephemeralcontainers` or `pods/attach` there. The
+  namespace is a trust boundary.
+- **Admission policy** (Kyverno, Gatekeeper or a built-in ValidatingAdmissionPolicy): only pods running the
+  approved, signed image (verified with cosign) may use `serviceAccountName: ledgerly-app`. That still holds
+  against someone who can create pods.
+- **Vault side:** rate-limit quotas (`sys/quotas/rate-limit`) on the decrypt path to slow a bulk dump. An audit
+  device with alerts on unusual decrypt volume or a login from a new source. A short `token_ttl`.
+  `token_bound_cidrs` exists, but it is weak in Kubernetes, where pod IPs change.
+- **Detection in Kubernetes:** audit logs for `TokenRequest` on `ledgerly-app`, for pods created with that SA,
+  and for `exec` into the app pod.
+- **Limiting the blast radius:** the `ledgerly-app` policy can only `datakey` and `decrypt`. The KEK can't be
+  exported, so the attacker gets DEKs one at a time, only while they keep access, and revoking it ends the
+  attack. Nothing permanent leaks, unlike the static `DATA_KEY`.
+
+**Also worth closing:**
+
+- NetworkPolicy so that only `ledgerly-app` reaches Postgres (that alone stops intruder v1) and only expected
+  namespaces reach Vault. It doesn't stop a malicious pod inside `ledgerly`.
+- A least-privilege Postgres role instead of a superuser. A superuser can run `COPY ... TO PROGRAM`, which
+  executes shell commands in the database container. The app needs only `SELECT`, `INSERT` and `UPDATE` on
+  `customers`.
+- Root on a node is game over for every pod on it: tokens, env and memory. Only node hardening, runtime
+  detection (for example Falco) and isolating sensitive workloads on their own nodes help.
+
 **Q3.5**
+
+**Vault calls.**
+
+- **Per write:** one `transit/datakey/plaintext/ledgerly-kek`, for a new DEK for that one row.
+- **Per read of `/customers?limit=50`:** one `transit/decrypt/ledgerly-kek` per envelope row on the page, so
+  50 now that every row is envelope (static or `none` rows would need none). The calls are serial, one HTTP
+  round trip after another, so latency grows with the page size.
+- **Plus logins:** about one per hour (the token TTL is 1 h, renewed when less than 60 s is left), and each one
+  makes Vault call TokenReview.
+
+Measured on the live app, around one request:
+
+```
+$ curl -s localhost:30085/stats      # before: rows 1016, {'datakey': 171, 'decrypt': 1060}
+GET /customers?limit=50 -> 200 in 0.053668s
+$ curl -s localhost:30085/stats      # after:  rows 1016, {'datakey': 171, 'decrypt': 1110}
+```
+
+That is +50 `decrypt` for one page, in about 54 ms (about 1 ms per call inside the cluster, more across zones
+or with TLS). `datakey: 171` is the 171 rows the pod has written since it started.
+
+**Vault down for five minutes.**
+
+- **Writes fail closed.** `datakey` fails, the writer logs `write failed: ...` and the row is dropped: there is
+  no retry and no queue. At one write per 60 s that is about 5 lost customers (about 60 at the chart's default
+  of 5 s). `POST /customers` returns 500. Nothing is written in plaintext, which is the right failure.
+- **Reads partly work.** `/customers` still returns 200 with names and emails, but every envelope row comes back
+  with `card_number: null` and an `error`. The data in Postgres is safe, just unreadable until Vault returns.
+- **How Vault is down matters.** A sealed Vault answers at once with `503 Vault is sealed`. An unreachable one
+  makes every call wait for the app's 5 s timeout, so one `?limit=50` page could take 50 × 5 s ≈ 4 minutes,
+  long after the client has given up.
+- `/healthz` doesn't check Vault, so the pods stay Ready and the outage doesn't cascade.
+- Recovery is automatic. With Raft storage the app's Vault token survives a Vault restart. (With the original
+  dev-mode Vault, a restart would also have lost the KEK, and every envelope row with it.)
+
+Seen for real today: Vault came up sealed after a restart (10:24:23 to 10:27:01, before `vault/unseal.sh`).
+The app was still in static mode then, so it never noticed. In envelope mode, those 2.5 minutes would have
+dropped about three writes.
+
+**Caching DEKs.** Every row has its own DEK, so there are two different caches:
+
+| | Write side: reuse one DEK for N rows or T minutes | Read side: cache unwrapped DEKs (wrapped → plaintext, with a TTL) |
+|---|---|---|
+| Vault calls | `datakey` drops from 1 per write to 1 per N writes | Repeat reads of the same rows skip Vault. A first read of 50 different rows is still 50 calls unless those rows share DEKs. |
+| During a Vault outage | Writes go on until that DEK's N uses or TTL run out | Reads of cached rows go on; uncached rows still fail |
+| Damage from one leaked DEK | It decrypts N rows instead of one | It still decrypts one row each, but many plaintext DEKs sit in memory at once, and for longer: a bigger prize for `exec`, a core dump or root on the node |
+
+The two work together: rows that share a DEK make the read cache effective (50 rows under one DEK cost one
+`decrypt`). The trade-off is fewer calls, lower latency and riding out short outages, against a bigger blast
+radius per DEK and more key material in memory. Bound it with a maximum number of uses per DEK, a short TTL,
+memory-only storage, never logging a DEK, and keeping N well under the 2³² random-nonce limit per key (Q2.4).
+
+**If a DEK leaks.** Vault doesn't store DEKs, so there is nothing to rotate there. The affected rows have to be
+re-encrypted under new DEKs: that is the app's `rekey` command. Rotating the KEK and running `rewrap` does not
+help: it re-wraps the same DEK, so the leaked plaintext DEK still opens those rows. And copies stolen before the
+`rekey` stay exposed.
 
 ## Part 4 - Key rotation
 
@@ -297,3 +839,48 @@ Vault commands for the rewrap role (or point to `vault/setup-rewrap.sh`):
 **W5**
 
 ## Bonus (list what you did and where it lives)
+
+**B4 Production-shaped Vault (done).**
+
+- What it is: Vault with integrated Raft storage on a 1Gi PVC instead of dev mode,
+  [platform/vault-values-raft.yaml](platform/vault-values-raft.yaml). The dev-mode file is kept for reference.
+- Initialised by hand with 1 key share and a threshold of 1 (a lab simplification: production uses something
+  like 5 shares with a threshold of 3, held by different people). The init output is stored outside the repo,
+  mode 600, with a backup copy.
+- Unsealed by hand after every restart with [vault/unseal.sh](vault/unseal.sh). It reads the key from that
+  file and pipes it to `vault operator unseal` on stdin, so the key never appears in the laptop's process list
+  or shell history.
+- Part 3 was done against this Vault from the start. Evidence is in 3.1 (`Storage Type raft`) and 3.2: the KEK
+  was created at 11:47:59, `vault-0` was deleted and came back sealed, it was unsealed at 11:48:42, and
+  `vault read transit/keys/ledgerly-kek` still showed version 1. A real restart was also observed. After a
+  Rancher Desktop restart, Vault was sealed from 10:24:23 to 10:27:01, until `vault/unseal.sh` ran. The app was
+  still in static mode then and didn't notice. In envelope mode, writes would have failed closed for those
+  2.5 minutes (Q3.5).
+- Lab shortcuts, not for production: TLS is disabled on the listener, there is a token with the guessable ID
+  `root` and no TTL, the unseal key sits in a file on the operator's laptop, and there is one replica.
+
+**Auto-unseal in a real cluster.** Add a `seal` stanza that points at a cloud KMS key, for example
+`seal "awskms" { region = "...", kms_key_id = "..." }` (or `gcpckms`, `azurekeyvault`, `pkcs11` for an HSM, or
+`transit` for a central Vault). Give the Vault pods an IAM identity for it (IRSA or EKS Pod Identity,
+GKE Workload Identity), with only `kms:Encrypt`, `kms:Decrypt` and `kms:DescribeKey` on that key. At init, Vault
+has the KMS key encrypt its root key, and it stores only the wrapped root key. On every start, Vault calls KMS to
+unwrap it, so it unseals without a person. That is envelope encryption again, with KMS as Vault's KEK. Init then
+returns recovery keys (Shamir) instead of unseal keys; they are used for operations like `generate-root`, not
+for unsealing.
+
+What changes: whoever can call `kms:Decrypt` on that key can unseal a copy of Vault's storage, so that IAM
+permission becomes as sensitive as the unseal keys were, and CloudTrail should alert on its use. Deleting the
+KMS key destroys every secret in Vault, so set a long deletion waiting period and an explicit deny on
+`kms:ScheduleKeyDeletion`. If KMS is down, running nodes keep working but restarted ones stay sealed. Run 3 or
+5 Raft replicas across zones with a PodDisruptionBudget, TLS on the listener, and the initial root token
+revoked once setup is done.
+
+**Snapshots in a real cluster.** Integrated storage is backed up with
+`vault operator raft snapshot save <file>` (Vault Enterprise can schedule automated snapshots to S3, GCS or
+Azure). In open-source Vault, run a CronJob with its own Vault role whose policy allows only `read` on
+`sys/storage/raft/snapshot`. It saves a snapshot and uploads it to a bucket with versioning and Object Lock
+(write once, read many) in a separate account, with lifecycle expiry. The snapshot is encrypted by Vault's
+barrier, so it is useless without the unseal or recovery mechanism: back up the KMS key's availability and the
+recovery keys separately, never in the same place as the snapshots. Test restores regularly with
+`vault operator raft snapshot restore` into a scratch cluster. Losing Vault's data, or its unseal path, means
+losing the KEK and with it every envelope-encrypted row.
