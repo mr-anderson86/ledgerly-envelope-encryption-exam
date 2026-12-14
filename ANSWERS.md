@@ -813,18 +813,403 @@ help: it re-wraps the same DEK, so the leaked plaintext DEK still opens those ro
 
 Vault commands for the rewrap role (or point to `vault/setup-rewrap.sh`):
 
+They are in [vault/setup-rewrap.sh](vault/setup-rewrap.sh), with the policy in
+[vault/policies/ledgerly-rewrap.hcl](vault/policies/ledgerly-rewrap.hcl):
+
 ```bash
+vault policy write ledgerly-rewrap - < vault/policies/ledgerly-rewrap.hcl
+#   path "transit/rewrap/ledgerly-kek" { capabilities = ["update"] }
+
+vault write auth/kubernetes/role/ledgerly-rewrap \
+    bound_service_account_names=ledgerly-rewrap \
+    bound_service_account_namespaces=ledgerly \
+    audience=vault \
+    token_policies=ledgerly-rewrap \
+    token_no_default_policy=true \
+    token_ttl=15m
+```
+
+`token_no_default_policy=true` leaves Vault's `default` policy off the job's token, so it carries only
+`ledgerly-rewrap`. `token_ttl=15m` keeps it short-lived: the app logs in again before the token expires, so a
+long run still works. The job and its ServiceAccount are in [tools/rewrap-job.yaml](tools/rewrap-job.yaml):
+the app's pod (same image, `deps` init container, code ConfigMap and DB env) with SA `ledgerly-rewrap`,
+`VAULT_ROLE=ledgerly-rewrap`, a projected token with audience `vault`, and `automountServiceAccountToken: false`
+(the job never talks to the Kubernetes API).
+
+**4.1 Rotate the KEK (evidence)**
+
+```
+$ vault write -f transit/keys/ledgerly-kek/rotate
+keys                      map[1:1796212079 2:1797265082]
+latest_version            2
+min_decryption_version    1
+min_encryption_version    0
+
+$ sleep 15; curl -s localhost:30085/stats
+{"mode": "envelope", "rows": 1029, "by_enc": {"envelope": 1029}, "by_kek_version": {"v2": 1, "v1": 1028},
+ "vault_calls_since_start": {"datakey": 11}}
+
+$ curl -s 'localhost:30085/customers?limit=50' | grep -c '"error"'
+0
 ```
 
 **Q4.1**
 
+**What changed for new rows.** After the rotation, `transit/datakey` wraps each new DEK with KEK version 2,
+because `min_encryption_version = 0` means "always the latest version". New rows store
+`dek_wrapped = vault:v2:...`. Nothing else changes for them: each row still gets its own fresh DEK, and the card
+is still encrypted with that DEK in the app. The KEK never encrypts a card. It only wraps DEKs.
+
+**What changed for old rows: nothing.** The rotation only added version 2 to the key's keyring inside Vault. Not
+one `card_number` or `dek_wrapped` in Postgres was touched: the 1028 old rows still say `vault:v1:...`. That is
+why the rotation was instant and would be just as instant at 10 million rows. It also needed no app change and
+no restart.
+
+**Why old rows still decrypt.** A Transit key is a keyring: Vault keeps every version
+(`keys map[1:... 2:...]`), and `min_decryption_version` is still 1, so it is still allowed to use version 1.
+The app doesn't choose a version. It sends the whole wrapped string to `transit/decrypt/ledgerly-kek`, and Vault
+reads the `vault:v1:` prefix and unwraps with the matching version. The app reads the prefix only to count rows
+for `/stats` (`key_version()`).
+
+**Where the KEK version is recorded.**
+
+- Per row, in Postgres: the `vault:vN:` prefix of `dek_wrapped`.
+- In Vault, in the key's metadata: the `keys` map (version → creation time), `latest_version` (used for new
+  wraps), and `min_decryption_version` (the oldest version still allowed to decrypt).
+
+Rotation alone doesn't satisfy the compliance rule. 1028 rows still depend on version 1, and version 1 is still
+usable. That takes the rewrap (4.2) and then retiring version 1 (4.3).
+
+**4.2 The rewrap job (evidence)**
+
+```
+$ vault/setup-rewrap.sh
+Success! Uploaded policy: ledgerly-rewrap
+Success! Data written to: auth/kubernetes/role/ledgerly-rewrap
+--- role ledgerly-rewrap
+audience                                    vault
+bound_service_account_names                 [ledgerly-rewrap]
+bound_service_account_namespaces            [ledgerly]
+token_no_default_policy                     true
+token_policies                              [ledgerly-rewrap]
+token_ttl                                   15m
+
+$ kubectl apply -f tools/rewrap-job.yaml
+serviceaccount/ledgerly-rewrap created
+job.batch/ledgerly-rewrap created
+$ kubectl -n ledgerly wait --for=condition=complete job/ledgerly-rewrap --timeout=300s
+job.batch/ledgerly-rewrap condition met
+
+$ kubectl -n ledgerly logs job/ledgerly-rewrap
+[16:48:33] logged in to Vault as role 'ledgerly-rewrap', token valid 900s, policies ['ledgerly-rewrap']
+[16:48:34] rewrap: progress done=100 failed=0 last_id=100
+[16:48:34] rewrap: progress done=200 failed=0 last_id=200
+...
+[16:48:39] rewrap: progress done=1000 failed=0 last_id=1000
+[16:48:40] rewrap: progress done=1059 failed=0 last_id=1059
+[16:48:40] rewrap: done=1059 failed=0
+
+$ curl -s localhost:30085/stats
+{"mode": "envelope", "rows": 1059, "by_enc": {"envelope": 1059}, "by_kek_version": {"v2": 1059},
+ "vault_calls_since_start": {"datakey": 41, "decrypt": 60}}
+```
+
+1059 rows were re-wrapped in about 7 s (about 150 per second, with a new DB connection per row). The job also
+re-wrapped the roughly 30 rows that were already on v2: `rewrap()` selects every envelope row and doesn't filter
+by version. That is harmless, but wasted calls at scale (Q4.4).
+
 **Q4.2**
+
+**Why the job has its own identity.** Least privilege in both directions:
+
+- **If the job reused `ledgerly-app`, it would get `datakey` and `decrypt`.** A batch job that walks every row
+  would then be able to unwrap every DEK and decrypt every card. A bug, a bad image or a compromised job pod
+  would mean the whole table in plaintext. With `ledgerly-rewrap` it can only re-wrap: a compromised job gets no
+  plaintext at all.
+- **The app doesn't get `rewrap`,** which it never uses. `check.sh` checks both policies.
+- **It needs a separate ServiceAccount, not just a separate Vault role.** Vault's Kubernetes auth tells callers
+  apart only by SA and namespace, so two workloads sharing one SA are the same identity to Vault.
+- **Audit and lifecycle.** Vault's audit log attributes each call to its role, so rotation traffic is separate
+  from app traffic. The role can be rate-limited on its own, and disabled or deleted between rotations without
+  touching the app.
+
+**Does the job see a plaintext DEK or a card number? No.**
+
+- It reads only `id, dek_wrapped`. It never selects `card_number`.
+- It sends a wrapped DEK to `transit/rewrap`. Vault unwraps it with v1 and wraps it again with v2 internally,
+  and returns only the new ciphertext. The plaintext DEK exists only inside Vault for that moment.
+- The job does see wrapped DEKs (old and new), and it has the DB password, so it could read the card
+  ciphertext. Without `decrypt` that is useless.
+
+**Did any `card_number` change? No.** No new DEK was created. Each row keeps the same DEK, and its
+`card_number` is unchanged byte for byte. Only `dek_wrapped` changed, from `vault:v1:...` to `vault:v2:...`: the
+same DEK, wrapped by the new KEK version. Replacing the DEK itself, which does change `card_number`, is `rekey`
+(4.4).
+
+**What that means for the cost of rotation.** Rotating the KEK costs one Vault call and one small `UPDATE`
+(about 90 bytes of `dek_wrapped`) per row, whatever the size of the data. No customer data is read, decrypted
+or re-encrypted. If every row held a 10 MB document, the rewrap would still only touch those 90 bytes: the cost
+scales with the number of DEKs, not the amount of data. There is no downtime and no app change. During the
+rewrap both v1 and v2 rows decrypt, so the app never notices. Compare the static key (Q2.5): rotating it meant
+decrypting and re-encrypting every card in the app, holding two keys, changing the code, and hours of outage.
+
+It is not free at scale. A Postgres `UPDATE` still writes a new version of the whole row (MVCC), so you still get
+WAL and table bloat per row (Q4.4). But there is no crypto on the data, no plaintext anywhere, and it can run
+slowly in the background. That is what makes a yearly KEK rotation routine instead of a project.
+
+**4.3 Retire the old version (evidence)**
+
+```
+$ vault write transit/keys/ledgerly-kek/config min_decryption_version=2
+keys                      map[2:1797265082]
+latest_version            2
+min_available_version     0
+min_decryption_version    2
+min_encryption_version    0
+
+$ curl -s 'localhost:30085/customers?limit=200' | grep -c '"error"'
+0
+```
+
+Every row in the table decrypts through Vault, not only the newest 500 that `check.sh` reads:
+`decrypted 1067 failed 0`.
+
+Vault refuses an old v1 ciphertext (the wrapped DEK of row 813, saved in the 3.4 evidence), even for the root
+token:
+
+```
+$ vault write -field=plaintext transit/decrypt/ledgerly-kek ciphertext='vault:v1:/Sl8fvKY8zDwnNDrVFj1Y6BVz...'
+Error writing data to transit/decrypt/ledgerly-kek: Error making API request.
+Code: 400. Errors:
+* ciphertext or signature version is disallowed by policy (too old)
+```
+
+```
+$ tools/check.sh
+== App
+  PASS  app reachable at http://localhost:30085
+  PASS  app runs in envelope mode
+  PASS  all 1066 rows are envelope-encrypted
+  PASS  every DEK is wrapped by the same KEK version (v2)
+  PASS  the app decrypts the newest 500 rows without errors
+  PASS  static key Secret is gone
+  PASS  no Helm release revision still holds the static key
+== Vault
+  PASS  KEK has been rotated (latest_version=2)
+  PASS  min_decryption_version=2 retires older versions
+  PASS  rows use the latest KEK version
+  PASS  role ledgerly-app requires audience 'vault'
+  PASS  policy ledgerly-app: datakey/decrypt only
+  PASS  role ledgerly-rewrap has its own ServiceAccount ([ledgerly-rewrap])
+  PASS  policy ledgerly-rewrap: rewrap only
+== Intruders (last 40 s of logs)
+  PASS  intruder-v1 reads rows but gets ciphertext only
+  PASS  intruder-v2 reads rows but gets ciphertext only
+
+Result: 16 passed, 0 failed
+```
 
 **Q4.3**
 
+**If `min_decryption_version=2` had been set before the rewrap.** At that point 1028 rows had DEKs wrapped by
+v1. Every read of those rows would have failed with `400 ... disallowed by policy (too old)`, so `/customers`
+would have returned an `error` instead of the card for all of them. The rewrap job would have failed too:
+`transit/rewrap` has to unwrap with v1 inside Vault before it can wrap with v2, and Vault refuses. So the tool
+meant to fix the problem would fail on every v1 row. It would be an outage, not data loss: setting
+`min_decryption_version=1` again, running the rewrap, then raising it would recover. That works only because
+nothing had been destroyed. The order is: rotate, rewrap, verify that every row is on the new version and
+decrypts, then retire.
+
+**Why this step, and not the rotation, satisfies the rule.** The rule is "no data may depend on the old key
+version".
+
+- The rotation only adds v2. New wraps use it from then on (`min_encryption_version = 0` means the latest), but
+  all existing rows still depended on v1, and v1 could still decrypt.
+- The rewrap moves the data off v1.
+- `min_decryption_version=2` enforces it. v1 can no longer decrypt anything, so nothing can depend on it, not a
+  missed row and not an old backup restored into the table.
+- It also proves it. Any row still on v1 would now fail loudly, which is why every row was decrypted
+  afterwards.
+
+**Does it destroy the old key material? No.** `min_decryption_version` is a policy setting, not a deletion.
+The v1 key is still in Vault's storage: `min_available_version` is still 0, and Vault's error says "disallowed
+by policy", not "key not found". The `keys` map just stops listing versions below the minimum. Setting
+`min_decryption_version=1` again would bring v1 back instantly.
+
+To actually destroy it: `vault write transit/keys/ledgerly-kek/trim min_available_version=2`, which deletes the
+versions below 2 from Vault's storage permanently. I did not run it, for two reasons:
+
+- Every database backup taken before the rewrap holds `vault:v1:` DEKs. Trimming v1 makes those backups
+  undecryptable forever (crypto-shredding). That should happen deliberately, once the backup retention period
+  has passed, not as a side effect of rotation.
+- Even after `trim`, v1 survives in every Raft snapshot or backup of Vault's storage taken before it. Restoring
+  one brings v1 back. Real destruction also means letting those snapshots expire.
+
 **Q4.4**
 
+**How long.** At 1,000 rewraps per second, 10,000,000 rows take 10,000 s, about **2.8 hours**. At the rate
+measured here (about 150 per second, with a new DB connection per row) it would be about 18.5 hours. It also
+means 1,000 `UPDATE`s per second on Postgres. Each one writes a new row version (MVCC): 10 million new tuples,
+heavy WAL, replica lag, and a table that roughly doubles until autovacuum catches up. Nothing forces a fast run.
+Old versions keep decrypting until `min_decryption_version` is raised, and the rule is yearly, so the rewrap can
+run slowly over hours or days.
+
+**Rate.** The job shares Vault with the live app. Run flat out, it would slow or break the app's `datakey` and
+`decrypt` calls, and the app fails closed: customers aren't saved and reads return `error`.
+
+- Throttle the job on the client side (N rewraps per second, a pause between batches), and back off on `429`
+  and `5xx`.
+- Or enforce it in Vault: a rate-limit quota (`sys/quotas/rate-limit`) on the path
+  `transit/rewrap/ledgerly-kek` throttles only rewrap traffic, never the app's paths.
+- Run it off-peak, and watch Vault's latency and the app's error rate while it runs.
+
+**Batching.** `rewrap()` already pages correctly, with keyset pagination (`id > last_id ORDER BY id LIMIT
+REWRAP_BATCH`) instead of `OFFSET`. But for every row it opens a new DB connection, makes one Vault call and runs
+one autocommit `UPDATE`. At scale:
+
+- Use one pooled connection.
+- Use Transit's `batch_input`: `transit/rewrap` accepts a list of ciphertexts, so one HTTP call can re-wrap 100
+  to 1,000 DEKs.
+- Write each batch in one short transaction (for example `UPDATE ... FROM (VALUES ...)`). Keep transactions
+  short, so they don't hold locks or block vacuum.
+
+**Resumability.** `last_id` lives only in the job's memory, so a crash at row 6,000,000 restarts from row 0.
+Saving a checkpoint in a table would help, but it's simpler to make the query resume by itself: select only the
+rows that are not yet on the latest version (`WHERE dek_wrapped NOT LIKE 'vault:v2:%'`, backed by an index or a
+`kek_version` column). Every run then continues where the last one stopped, and it stops wasting calls on rows
+already on the latest version. Today's run also re-wrapped the roughly 30 rows written after the rotation. The
+job becomes idempotent, so `backoffLimit` retries are safe, and the id range can be split across parallel pods
+(an Indexed Job) within the rate budget. Before raising `min_decryption_version`, check that the count of rows
+not on the latest version is 0.
+
+**Concurrent writes: the concern `rewrap()` already handles.** The `UPDATE` is conditional:
+
+```sql
+UPDATE customers SET dek_wrapped = <new> WHERE id = <id> AND dek_wrapped = <old>
+```
+
+That is optimistic concurrency, a compare-and-swap. If the row changed between the job's `SELECT` and its
+`UPDATE`, the condition matches nothing and the job leaves the row alone. Without it, a race with `rekey` would
+destroy data: `rekey` gives a row a new DEK (new `card_number`, new `dek_wrapped`), then the job writes back a
+re-wrap of the old DEK. The row would end up with a new `card_number` and the old DEK, undecryptable forever.
+(`rewrap()` doesn't check the row count, so a skipped row is still counted as `done`. That is harmless, because
+whichever write won already used the latest version.) Rows the app writes during the job need nothing:
+`datakey` already wraps them with the latest version.
+
+**4.4 Rekey the compromised window (evidence)**
+
+First run, window `1067..1076`. Row 1076 is inside it:
+
+```
+$ kubectl -n ledgerly exec ledgerly-postgres-0 -- psql -U ledgerly -Atc \
+    "select min(id), max(id) from customers where created_at > now() - interval '10 minutes'"
+1067|1076
+
+before  /customers/raw  1076  card_number "6ZsjYlIEiNzGNe4bg7xtuFJduKTMHB0P3QVLYWvt4+fmc+BmlZPE0vd/Om1dhN0="
+                              dek_wrapped "vault:v2:EJVrVemj8WTiQo+j/xdr4sCRdLjyLexSB7uSnsH4VPsLR2pJXUMELsTly9pzm+UMuL4KLsi0EQ+bHemD"
+        /customers      1076  card_number "4000 5623 2135 7911"
+
+$ kubectl -n ledgerly exec deploy/ledgerly-app -- python /app/app.py rekey 1067 1076
+[17:09:18] rekey: 10 envelope rows with id 1067..1076
+[17:09:18] logged in to Vault as role 'ledgerly-app', token valid 3600s, policies ['default', 'ledgerly-app']
+[17:09:18] rekey: done=10 failed=0
+
+after   /customers/raw  1076  card_number "K2upKMXc0VXmrrgh+T6odJhPw11TWmxbH36xMOkxWMEDVhy8N6AcqustixW00bw="
+                              dek_wrapped "vault:v2:vNJv8VFtlmpA4QHcGXwEOYG5b9mXusiA3CnlZLU0dGRyfQVh1k6FVGha4s58o+1qjqs3k16hFTOaDaEs"
+        /customers      1076  card_number "4000 5623 2135 7911"    (the same card)
+```
+
+The first run didn't save a row just outside the window, so I ran it again on a fresh window, `1074..1083`, with
+one row just inside it (1074) and one just outside it (1073):
+
+```
+$ read FROM TO < <(kubectl -n ledgerly exec ledgerly-postgres-0 -- psql -U ledgerly -Atc \
+    "select min(id), max(id) from customers where created_at > now() - interval '10 minutes'" | tr '|' ' ')
+window: 1074..1083
+
+# BEFORE
+$ curl -s 'localhost:30085/customers/raw?limit=30' | jq --argjson a "$FROM" '.[] | select(.id==$a or .id==$a-1) | {id, card_number, dek_wrapped}'
+{ "id": 1074, "card_number": "AiMtpU442swGRH+/HpYnQMkJ4Za7FLgaFhTsR+lXnp92XpuYbxpNOreRal8IRGU=",
+  "dek_wrapped": "vault:v2:Um/y0VwE+YbzMUAZejrA2FhdOrg29kBPcv20A9YJO1eLWJXB3Wv4Bxo5u1XuPXlF0c9PEu1AmxYzu1BX" }
+{ "id": 1073, "card_number": "pH25xJVbqV0ydO2Rgv8+a0GvmHkpaBed7z+On2ITZVDoYIYVRP7l35yvqwLeP/I=",
+  "dek_wrapped": "vault:v2:NmRcPtWSK6Zyx4n6wkQ0WtNH0xWzN3X8Uoxq89tcCexXv9KLrzWTuKiPG3p2JiA6gS46hUPbxlqNqDDz" }
+
+$ kubectl -n ledgerly exec deploy/ledgerly-app -- python /app/app.py rekey "$FROM" "$TO"
+[17:13:30] rekey: 10 envelope rows with id 1074..1083
+[17:13:30] rekey: done=10 failed=0
+
+# AFTER
+{ "id": 1074, "card_number": "ddjaJaodkJ1XJ1zIAXnDxQpfQzeOP0AD+rdjtZtqhzGKjHwBduTDxklA4nfZM9c=",
+  "dek_wrapped": "vault:v2:WAyafRXRSwIQkHKpnchcvRRAynQ+unT5BB49BxzXa0w22O1SsxzDqpIVR58LF/kAL4tDsOYu9L3T9yno" }
+{ "id": 1073, "card_number": "pH25xJVbqV0ydO2Rgv8+a0GvmHkpaBed7z+On2ITZVDoYIYVRP7l35yvqwLeP/I=",
+  "dek_wrapped": "vault:v2:NmRcPtWSK6Zyx4n6wkQ0WtNH0xWzN3X8Uoxq89tcCexXv9KLrzWTuKiPG3p2JiA6gS46hUPbxlqNqDDz" }
+
+# /customers still decrypts both
+{ "id": 1074, "kek_version": "v2", "card_number": "4000 8246 8562 2260", "error": null }
+{ "id": 1073, "kek_version": "v2", "card_number": "4000 7805 1463 7994", "error": null }
+```
+
+| Row | `card_number` | `dek_wrapped` | Decrypts |
+|---|---|---|---|
+| 1074 (inside) | changed | changed (still `v2`) | yes |
+| 1073 (outside) | unchanged | unchanged | yes |
+| 1076 (first run, inside) | changed | changed | yes, to the same card `4000 5623 2135 7911` |
+
+(Row 1073 was inside the first window, so it had already been re-keyed once; in the second run it is outside the
+window and stays unchanged. Row 1074 was re-keyed in both runs.)
+
 **Q4.5**
+
+**Why the KEK rotation and the rewrap don't fix this.** The attacker didn't steal the KEK. They stole plaintext
+DEKs from the app's memory, together with the card ciphertext the app had read. With those two they need
+nothing from Vault: it is an offline AES-GCM decryption. Rotating the KEK and re-wrapping change only how each
+DEK is wrapped (`dek_wrapped` goes from v1 to v2). The DEKs themselves, and the `card_number` ciphertext they
+open, stay exactly the same, so the stolen DEKs still work. KEK rotation protects against a compromised KEK,
+or a stolen wrapped DEK used through Vault, which is not what happened. The fix has to replace the DEK, and that
+means re-encrypting the card under a new one: `rekey`.
+
+**Which columns changed, and why.**
+
+- **The re-keyed row (1074): both `card_number` and `dek_wrapped`.** `rekey` unwraps the old DEK, decrypts the
+  card, encrypts it again under a fresh DEK (and a fresh random nonce), and stores the new DEK wrapped by the
+  latest KEK version. That is still `vault:v2:`, because v2 was already the latest. The card itself is the same
+  (row 1076 decrypts to `4000 5623 2135 7911` before and after).
+- **The row outside the window (1073): nothing.** `rekey` only touches envelope rows with `id` in
+  `[FROM, TO]`, and its `UPDATE` is conditional on the old `dek_wrapped`, like `rewrap`.
+- **Compare with the rewrap (4.2):** there only `dek_wrapped` changed. Rewrap changes the wrapping. Rekey
+  changes the key.
+
+**Why `rekey` runs with the app's identity, not `ledgerly-rewrap`.** `rekey` must unwrap the old DEK
+(`transit/decrypt`), decrypt the card, and get a new DEK (`transit/datakey`). Those are exactly the app's
+permissions. `ledgerly-rewrap` has neither, by design: its whole point is that a job walking every row can't
+decrypt any of them (Q4.2), and `check.sh` checks that. Re-keying necessarily handles plaintext DEKs and card
+numbers, so it has to run as an identity that is already trusted with them. Better still would be a dedicated
+`ledgerly-rekey` role and ServiceAccount with the same two capabilities, run as a Job and created only for the
+incident. That gives a separate audit trail and can be revoked afterwards. Running it with `kubectl exec` into
+the app pod, as the exam does, uses exactly the access the attacker had.
+
+**What is still exposed after the re-key.** The re-key protects only the current copy of the rows in its range.
+
+- **Everything the attacker already copied.** Their stolen DEKs plus the stolen ciphertext stay readable to them
+  forever, and re-keying doesn't take anything back. Those card numbers should be treated as compromised (for
+  real cards: tell the card issuers and reissue, as part of PCI incident response).
+- **Rows the app only read during the window.** Every `/customers` call unwraps one DEK per row, so the DEKs of
+  every row read in those ten minutes were in memory too, and are just as stolen. A `created_at` window misses
+  them all. The real scope is every row whose DEK was in memory: written or read. Vault's audit log can find
+  them: every `transit/decrypt` in the window, with request fields HMAC-ed so they can be matched against the
+  stored `dek_wrapped` values (`sys/audit-hash`). Without an audit log, the safe choice is to re-key everything.
+- **Last night's backup.** It doesn't contain the rows written during the window (they didn't exist yet), but
+  it does contain the `card_number` and `dek_wrapped` of every older row the app read during the window, and the
+  stolen DEKs open those copies. WAL archives, replicas and dead tuples in the live table are copies too. Re-keying
+  the live row changes none of them. Those copies stay readable until they expire.
+- **Plaintext card numbers in memory.** A shell in the app pod could also read decrypted cards straight from
+  memory, or just call `localhost:8080/customers?limit=500` (Q3.4). That needs no DEK at all, so re-keying is
+  irrelevant to it.
+- **The app's credentials.** The Vault token in memory and the projected ServiceAccount token (1 h each) let the
+  attacker call `transit/decrypt` for any row, not only the window, until they expire. The pod's environment
+  also held `DB_PASSWORD`. Incident response therefore also means revoking the app's Vault tokens
+  (`vault lease revoke -prefix auth/kubernetes/login`), restarting the pod so it gets new tokens, rotating the DB
+  password, and finding out how the attacker got a shell in the first place.
 
 ## Written questions
 

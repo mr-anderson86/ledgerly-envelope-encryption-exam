@@ -1,0 +1,113 @@
+# Part 4.2: re-wrap every envelope DEK under the newest KEK version.
+#
+#   vault/setup-rewrap.sh                          # once: Vault policy + role ledgerly-rewrap
+#   kubectl apply -f tools/rewrap-job.yaml
+#   kubectl -n ledgerly wait --for=condition=complete job/ledgerly-rewrap --timeout=300s
+#   kubectl -n ledgerly logs job/ledgerly-rewrap
+#
+# Jobs are immutable: to run it again, `kubectl -n ledgerly delete job ledgerly-rewrap` first.
+#
+# The pod is the app's pod (same image, deps init container, code ConfigMap, DB env) with a different
+# identity: ServiceAccount ledgerly-rewrap, which Vault maps to a policy that allows transit/rewrap only.
+# Vault unwraps and re-wraps internally and returns only the new wrapped DEK, so this job never holds a
+# plaintext DEK, and it never reads card_number.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ledgerly-rewrap
+  namespace: ledgerly
+  labels:
+    app.kubernetes.io/part-of: ledgerly
+    app: ledgerly-rewrap
+automountServiceAccountToken: false     # no Kubernetes API token: the job only talks to Vault and Postgres
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ledgerly-rewrap
+  namespace: ledgerly
+  labels:
+    app.kubernetes.io/part-of: ledgerly
+    app: ledgerly-rewrap
+spec:
+  backoffLimit: 1                       # rewrap is idempotent, one retry is enough
+  activeDeadlineSeconds: 600
+  # no ttlSecondsAfterFinished: keep the finished pod so its log can be shown as evidence
+  template:
+    metadata:
+      labels:
+        app: ledgerly-rewrap
+    spec:
+      serviceAccountName: ledgerly-rewrap
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      initContainers:
+        - name: deps
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - >-
+              pip install --quiet --no-cache-dir --disable-pip-version-check --root-user-action=ignore
+              --target /deps 'psycopg[binary]>=3.2,<4' 'cryptography>=44,<50'
+          volumeMounts:
+            - name: deps
+              mountPath: /deps
+      containers:
+        - name: rewrap
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/app.py", "rewrap"]
+          env:
+            - name: PYTHONPATH
+              value: /deps
+            - name: ENCRYPTION_MODE
+              value: "envelope"
+            - name: REWRAP_BATCH
+              value: "100"
+            - name: DB_HOST
+              value: ledgerly-postgres
+            - name: DB_NAME
+              valueFrom: { secretKeyRef: { name: ledgerly-db, key: POSTGRES_DB } }
+            - name: DB_USER
+              valueFrom: { secretKeyRef: { name: ledgerly-db, key: POSTGRES_USER } }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: ledgerly-db, key: POSTGRES_PASSWORD } }
+            - name: VAULT_ADDR
+              value: "http://vault.vault:8200"
+            - name: VAULT_AUTH_PATH
+              value: "kubernetes"
+            - name: VAULT_ROLE
+              value: "ledgerly-rewrap"
+            - name: VAULT_TRANSIT_MOUNT
+              value: "transit"
+            - name: VAULT_TRANSIT_KEY
+              value: "ledgerly-kek"
+            - name: VAULT_JWT_PATH
+              value: /var/run/secrets/vault/token
+          volumeMounts:
+            - name: code
+              mountPath: /app
+            - name: deps
+              mountPath: /deps
+            - name: vault-token
+              mountPath: /var/run/secrets/vault
+              readOnly: true
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: code
+          configMap:
+            name: ledgerly-app-code
+        - name: deps
+          emptyDir: {}
+        # Short-lived ServiceAccount token for Vault only (audience "vault"), like the app's.
+        - name: vault-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: "vault"
+                  expirationSeconds: 3600
