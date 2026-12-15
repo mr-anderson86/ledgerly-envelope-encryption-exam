@@ -1253,6 +1253,101 @@ database gets everything.
 
 **W2**
 
+**If `vault-0` restarted in dev mode, as the exam had it.** Dev mode keeps all of Vault's storage in memory
+(`Storage Type inmem`). A restart loses all of it, not only the KEK: the `transit/` mount and `ledgerly-kek`
+(every version), the Kubernetes auth config, both roles, both policies, and every token, including the one the
+app has cached. Vault comes back empty, with a new root token `root`.
+
+- **What it does to the data.** Every row is envelope-encrypted now (the static key is gone), so every card
+  number's DEK is wrapped by a key that no longer exists. Every card in the table is unreadable for good. Names
+  and emails survive only because they were never encrypted. In effect, the whole table is crypto-shredded by
+  accident.
+- **What the app does next.** Its cached token is rejected, and logging in again fails (no Kubernetes auth). So
+  every write fails closed and is dropped, and every read returns an `error` instead of the card. That lasts
+  until someone redoes Part 3.
+- **Redoing Part 3 doesn't bring the data back.** A new `ledgerly-kek` is new random key material under the
+  same name, starting again at version 1. The old `vault:v2:` rows fail because that version doesn't exist in
+  the new key. A `vault:v1:` value would be sent to the wrong key and fail the GCM tag check. The name and the
+  version label don't identify the key; only the key material does. New rows work, and the old ones stay
+  ciphertext forever.
+- **There is no way back.** The KEK could not have been backed up: it was created with `exportable=false` and
+  `allow_plaintext_backup=false`, so it never leaves Vault, and dev mode has no storage to snapshot. The only
+  protection is not to run dev mode: persistent storage, plus backups of that storage.
+
+**What happens with the Vault actually run here (Raft on a PVC, bonus B4).** A restart loses nothing. Vault
+comes back sealed, with the KEK, roles, policies and tokens intact on its PVC. Until it is unsealed, the app's
+writes fail closed and reads return an `error`. After `vault/unseal.sh`, everything resumes by itself. This
+happened for real after a Rancher Desktop restart on 2026-12-06, with the app in envelope mode:
+
+```
+[21:23:17] ledgerly starting: mode=envelope, writing one customer every 60s, port 8080
+[21:23:17] write failed: auth/kubernetes/login: HTTP 503 {"errors":["Vault is sealed"]}
+[21:24:17] write failed: auth/kubernetes/login: HTTP 503 {"errors":["Vault is sealed"]}
+
+GET /customers  ->  {"id": 1027, ..., "card_number": null, "error": "auth/kubernetes/login: HTTP 503 {\"errors\":[\"Vault is sealed\"]}"}
+```
+
+After `vault/unseal.sh` the app logged in and wrote again on its next cycle, with no restart. (It is the
+login that failed, not `datakey`: the app pod restarted with Rancher too, so it had no cached token.)
+
+**How Vault runs in production** (details and lab shortcuts in B4):
+
+- **Storage:** integrated Raft storage on persistent volumes (or Consul), never `inmem`.
+- **HA:** 3 or 5 Raft replicas spread across zones (anti-affinity, a PodDisruptionBudget). 3 survive the loss
+  of one node, 5 survive two. One active node, with standbys ready to take over. TLS on the listener and between
+  nodes. Often a dedicated cluster, or managed HCP Vault, rather than the cluster of the apps it protects.
+- **Unsealing:** auto-unseal through a cloud KMS or an HSM, so no person is needed after a restart. Init returns
+  recovery keys (Shamir) instead of unseal keys. The initial root token is revoked after setup, and a new one is
+  generated only when needed, by a quorum of recovery-key holders.
+- **Backups:** scheduled `vault operator raft snapshot save` to storage with versioning and object lock, in a
+  separate account. Restores are tested regularly. The snapshots are useless without the unseal path, so the KMS
+  key and the recovery keys are protected separately.
+
+**Auto-unseal with a cloud KMS is envelope encryption.** With Shamir (as run here), people provide key shares,
+Vault rebuilds its root key, and the root key unlocks the keyring that encrypts all of Vault's storage:
+
+```
+unseal key share(s) ──Shamir──▶ root key ──decrypts──▶ keyring ──decrypts──▶ Vault storage on the PVC
+  (people, a file)               (RAM only)            (RAM only)            (Transit keys incl. ledgerly-kek,
+                                                                               policies, roles, tokens)
+```
+
+With auto-unseal (`seal "awskms" { kms_key_id = "..." }`), a KMS key replaces the people, and the roles line up
+exactly with Ledgerly's design:
+
+```
+                AUTO-UNSEAL (Vault)                         LEDGERLY (Part 3)
+ KEK   ┌─────────────────────────────────┐       ┌──────────────────────────────────┐
+       │ AWS KMS key                     │       │ ledgerly-kek in Vault Transit    │
+       │ never leaves KMS (HSM);         │       │ never leaves Vault;              │
+       │ used through IAM (kms:Decrypt)  │       │ used through a Vault role        │
+       └───────────────┬─────────────────┘       └────────────────┬─────────────────┘
+                       │ wraps                                    │ wraps
+ DEK   ┌───────────────▼─────────────────┐       ┌────────────────▼─────────────────┐
+       │ Vault's root key                │       │ the row's DEK                    │
+       │ stored WRAPPED in Raft,         │       │ stored WRAPPED in Postgres       │
+       │ next to the data it protects    │       │ (dek_wrapped), next to the card  │
+       └───────────────┬─────────────────┘       └────────────────┬─────────────────┘
+                       │ decrypts (locally)                       │ decrypts (locally)
+ data  ┌───────────────▼─────────────────┐       ┌────────────────▼─────────────────┐
+       │ keyring → Vault's storage       │       │ card_number                      │
+       └─────────────────────────────────┘       └──────────────────────────────────┘
+```
+
+| Auto-unseal, on every Vault start | Ledgerly, on every read |
+|---|---|
+| Vault reads its wrapped root key from its own storage | The app reads `dek_wrapped` from Postgres |
+| It calls `kms:Decrypt` with its IAM identity (IRSA or Pod Identity) | It calls `transit/decrypt` with its Vault role |
+| KMS returns the root key, which lives only in Vault's memory | Vault returns the DEK, which lives only in the app's memory |
+| Vault decrypts its keyring and storage locally | The app decrypts the card locally |
+| KMS never sees Vault's data, only a 32-byte key | Vault never sees the card, only a 32-byte DEK |
+
+Chained together, it is envelope encryption all the way down: KMS key → Vault root key → keyring →
+`ledgerly-kek` → a row's DEK → a card number. The same trade-offs apply one level up. Whoever can call
+`kms:Decrypt` on that key can unseal a copy of Vault's storage, so that IAM permission is now the crown jewel.
+Deleting the KMS key destroys everything in Vault and, through the KEK, every card. A KMS outage leaves
+restarted Vault nodes sealed.
+
 **W3**
 
 **W4**
