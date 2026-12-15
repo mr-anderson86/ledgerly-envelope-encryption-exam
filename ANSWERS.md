@@ -1454,6 +1454,47 @@ until they expire, so legal has to confirm that this is acceptable.
 
 **W5**
 
+There are two needs: finding a customer by full card number, and displaying the last four digits. Random-nonce
+AES-GCM gives a different ciphertext every time, so encrypting the search term never matches a stored value.
+Decrypting every row to compare would cost one Vault call per row, 10 million for a single search.
+
+**Approach 1: a blind index (keyed hash).** Add an indexed column `card_lookup` that holds
+`HMAC-SHA256(secret key, card number)`, with the card number normalised first (digits only). The same card always
+gives the same value, so a search computes the HMAC of the search term and runs `WHERE card_lookup = ...`.
+
+- **Why a plain hash isn't enough.** There are too few possible cards. With a known 6-digit bank prefix and the
+  last four digits stored in plaintext, 6 digits are left: a million combinations, and the check digit (Luhn) cuts
+  that to about 100,000. Anyone with a copy of the table could try them all instantly. A salt per row would make
+  searching impossible and would barely slow the guessing. With a secret key, the attacker can't compute the
+  values at all.
+- **Where the key lives.** In Vault, as a separate key from the KEK. Vault computes the HMAC itself
+  (`transit/hmac/ledgerly-lookup`), so the app never holds the key. That costs one extra Vault call per write and
+  one per search.
+
+**Approach 2: deterministic encryption.** Make the encryption repeatable, so that the same card always gives the
+same ciphertext, and search on `card_number` itself. Vault Transit supports this as convergent encryption
+(`derived=true`, `convergent_encryption=true`); AES-SIV is the general algorithm. It must never be done by reusing
+a fixed nonce with AES-GCM, which breaks the encryption (Q2.4).
+
+| | 1: blind index (HMAC) | 2: deterministic encryption |
+|---|---|---|
+| Columns | An extra `card_lookup` column next to the encrypted card | One column for both searching and decrypting |
+| Effect on the envelope design | None: random encryption and one DEK per row stay | All searchable rows share one key, so the per-row DEKs and their small blast radius are lost |
+| What a stolen table reveals | Which rows have the same card | Which rows have the same card |
+| If the key leaks | Cards can be guessed from `card_lookup` | Every card can be decrypted directly |
+| Changing the key | Recompute the column for every row, which means decrypting every card | Old and new ciphertexts stop matching until every row is re-encrypted; until then, search with both versions |
+| Searches supported | Exact match only | Exact match only |
+
+In both, someone holding the app's Vault token could still test guesses through Vault while the token is valid, so
+that path needs a rate limit and audit alerts.
+
+**I would choose approach 1.** It leaves the envelope design untouched, and the search key can't decrypt anything.
+
+**The last four digits.** Store them in a separate plaintext `last4` column when the row is written. The support
+tool reads only that column, so it never decrypts a card and needs no Vault access. PCI DSS allows the last four
+digits to be displayed. The cost is that they leave fewer digits to guess, which is one more reason `card_lookup`
+must use a secret key. Existing rows need a one-time job that decrypts each card and fills in both columns.
+
 ## Bonus (list what you did and where it lives)
 
 **B4 Production-shaped Vault (done).**
