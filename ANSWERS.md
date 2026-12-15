@@ -1408,6 +1408,50 @@ required before giving up automatic rotation for it.
 
 **W4**
 
+**Does it work as built? No**, for two reasons:
+
+1. **The key travels with the data.** The wrapped DEK is in the same row as the card (`dek_wrapped`), so every
+   backup, WAL archive and replica contains both. Clearing it in the live row doesn't touch those copies. Restore
+   last night's backup and `transit/decrypt` still unwraps that customer's DEK, because the KEK that wrapped it
+   still exists.
+2. **Most of the personal data isn't encrypted.** `name` and `email` are plaintext in the live table and in every
+   backup. No key protects them, so destroying a key erases nothing there.
+
+**Why the KEK can't be used for it.** The KEK is shared by all customers:
+
+- Deleting it would shred every customer.
+- Rotating it and giving this customer a new DEK changes only the live row. The backup still holds the old DEK
+  wrapped by the old KEK version, which still exists.
+- Destroying that old version (`trim`) would make the backup unreadable for every customer in it, not only this
+  one.
+
+**What I would change:**
+
+- **One key per customer**, so destroying it affects only that customer.
+- **Keep that key outside the main database**, so the database's backups never contain it.
+- **Encrypt all personal data with it**: name, email and card, in every table that holds them.
+
+Two places the key could live:
+
+| | A: one Vault key per customer | B: a separate key store |
+|---|---|---|
+| How | `transit/keys/customer-<id>` wraps the customer's DEK | A small separate database maps each customer to their DEK, wrapped by `ledgerly-kek` |
+| To erase a customer | Set `deletion_allowed=true` and delete the Vault key | Delete their row in the key store |
+| Pros | Strong isolation; the key material never leaves Vault | Scales to millions of customers; the KEK and the app's Vault policy stay as they are |
+| Cons | Millions of keys for Vault to manage; the app's policy needs a wildcard path | One more critical system: if it is lost, all the data is lost, so it needs replication and strict access control |
+
+I would choose B for Ledgerly at 10 million rows. Then deleting one row in the key store makes that customer's data
+unreadable in the live database and in all 30 days of backups at once.
+
+**The limit of both options.** The key store has backups too (for option A, Vault's Raft snapshots). A customer is
+erased only when the last backup of their key has expired, so those backups need a much shorter retention than 30
+days, for example one or two days. That is a trade-off against being able to recover the key store. Any plaintext
+copies outside the database (logs, exports, analytics, support tools) have to be deleted separately.
+
+**The simpler alternative.** Delete the live row, let the backups expire after 30 days, and keep a list of deleted
+customer IDs to delete again after any restore. It needs no redesign, but the data stays readable in the backups
+until they expire, so legal has to confirm that this is acceptable.
+
 **W5**
 
 ## Bonus (list what you did and where it lives)
