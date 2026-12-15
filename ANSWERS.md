@@ -1350,6 +1350,62 @@ restarted Vault nodes sealed.
 
 **W3**
 
+**API mapping.** `ledgerly-kek` becomes a symmetric KMS key, used through an alias such as `alias/ledgerly-kek`.
+
+| Vault call | Used by | AWS KMS API | Notes |
+|---|---|---|---|
+| `transit/datakey/plaintext/ledgerly-kek` | app, on every write | `GenerateDataKey` (`KeySpec=AES_256`) | Returns the plaintext DEK and the wrapped DEK (`CiphertextBlob`) |
+| `transit/decrypt/ledgerly-kek` | app, on every read | `Decrypt` | Takes the wrapped DEK, returns the plaintext DEK |
+| `transit/rewrap/ledgerly-kek` | rewrap job | `ReEncrypt` | Decrypts and re-encrypts entirely inside KMS; the plaintext DEK never leaves it |
+| `auth/kubernetes/login` | both | No KMS API | Each request is signed (SigV4) with temporary IAM credentials |
+
+`rewrap` is not `Encrypt`: that takes plaintext as input, so the job would first have to call `Decrypt` and hold
+every plaintext DEK, which is what its separate identity exists to prevent (Q4.2).
+
+**What replaces Vault's Kubernetes auth on EKS.** An IAM role per ServiceAccount, with no static access keys:
+
+- **IRSA:** the pod gets a projected ServiceAccount token with audience `sts.amazonaws.com`, and STS
+  (`AssumeRoleWithWebIdentity`) exchanges it for temporary credentials. The role's trust policy checks
+  `sub = system:serviceaccount:ledgerly:ledgerly-app` and `aud`. Those are the same checks as
+  `bound_service_account_names`, `bound_service_account_namespaces` and `audience` on the Vault role.
+- **EKS Pod Identity** (newer): an association maps cluster, namespace and ServiceAccount to an IAM role, and an
+  agent on the node hands out the credentials. It needs no OIDC provider per cluster.
+
+The Vault policies become IAM permissions on that one key, which the key policy must also allow:
+
+| Identity | Allowed | Not allowed |
+|---|---|---|
+| `ledgerly-app` role | `kms:GenerateDataKey`, `kms:Decrypt` | `kms:ReEncrypt*`, key administration |
+| `ledgerly-rewrap` role | `kms:ReEncryptFrom`, `kms:ReEncryptTo` | `kms:Decrypt`, `kms:GenerateDataKey` |
+
+**What KMS automatic key rotation does.** When enabled, KMS generates new key material on a schedule (365 days by
+default, configurable from 90 to 2560). The key ID, ARN and alias stay the same. New `GenerateDataKey` calls use
+the new material. KMS keeps all the old material until the whole KMS key is deleted, and `Decrypt` picks the
+right version by itself, so no application change is needed. It does not touch existing ciphertext: wrapped DEKs
+in Postgres are never re-wrapped, not even when they are read.
+
+**What that means for Part 4:**
+
+| Step | With KMS automatic rotation |
+|---|---|
+| 4.1 Rotate the KEK | Unnecessary by hand: KMS does it on schedule |
+| 4.2 Rewrap job | Unnecessary in normal operation: the old material stays available, so old wrapped DEKs keep decrypting |
+| 4.3 Retire the old version | Not possible: KMS has no `min_decryption_version`, and one old version of KMS-generated material can't be retired separately |
+| 4.4 Rekey compromised DEKs | Still needed: a stolen plaintext DEK works without KMS, and rotation changes neither the DEKs nor the data |
+
+**The compliance rule.** Automatic rotation satisfies "the KEK is rotated every year", but not "after a rotation
+no data may depend on the old key version": old DEKs stay wrapped by the old material. Meeting the rule as written
+takes a manual rotation, which brings 4.2 and 4.3 back:
+
+1. Create a new KMS key and point the alias at it, so new DEKs use the new key.
+2. Run `ReEncrypt` on every wrapped DEK, from the old key to the new one. The job needs `kms:ReEncryptFrom` on the
+   old key and `kms:ReEncryptTo` on the new one.
+3. Verify that no row uses the old key, then disable it, and schedule its deletion (a 7 to 30 day waiting period)
+   once the database backups that still need it have expired.
+
+The second half of the rule is the expensive part, so it is worth confirming with compliance that it is really
+required before giving up automatic rotation for it.
+
 **W4**
 
 **W5**
