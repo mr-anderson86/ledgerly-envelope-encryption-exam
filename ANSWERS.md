@@ -1215,6 +1215,42 @@ the app pod, as the exam does, uses exactly the access the attacker had.
 
 **W1**
 
+The two designs:
+
+- **A, envelope (as built).** The app calls `transit/datakey` and gets a fresh DEK, plaintext and wrapped. The
+  app encrypts the card itself, and stores the ciphertext and the wrapped DEK. To read, it sends only the wrapped
+  DEK to `transit/decrypt`.
+- **B, direct Transit.** The app sends the card number itself to `transit/encrypt` and stores the returned
+  `vault:vN:...`. To read, it sends that to `transit/decrypt` and gets the card number back. There are no DEKs,
+  and the app never holds a key.
+
+Something that does not separate them: plaintext crosses the network in both. In B it is the card. In A it is the
+plaintext DEK, which Vault returns on every write and read, and which is just as sensitive because it decrypts
+that row. Both need TLS (ideally mTLS) to Vault. Here it runs over plain HTTP.
+
+| | A: envelope | B: direct Transit |
+|---|---|---|
+| Latency | One Vault call per write and per read without caching (the same as B). Fewer with DEK reuse or a cache of unwrapped DEKs (Q3.5). The local AES costs microseconds. | One call per write and per read, always. Nothing can be cached without caching plaintext. |
+| Payload limits | Only DEKs (32 bytes) go to Vault, so any data size works: files, documents, blobs. | Every value goes through Vault and is subject to its request limit (`max_request_size`, 32 MiB by default). AWS KMS `Encrypt` takes at most 4 KB. Fine for a 19-byte card number, impossible for large data. |
+| Vault load | Vault handles only tiny DEKs. The AES work on the data is spread across the app pods. A rewrap moves about 90 bytes per row. | Vault does all the AES work on all the bytes, and its CPU and bandwidth grow with the data. A rewrap moves all the data through Vault. |
+| Availability | A hard dependency on Vault, but cached or reused DEKs can ride out short outages. | Every operation fails while Vault is down. |
+| Blast radius | Plaintext DEKs sit in app memory. A leaked DEK opens its row (N rows with reuse) offline, forever, which is the Q4.5 incident. KEK rotation doesn't change the DEKs; that needs a separate `rekey`. | No key material outside Vault: nothing an attacker could use offline. A rewrap re-encrypts the data itself, so rotation is real. But Vault sees every card in plaintext. |
+| Auditing | Vault sees one `decrypt` per row read, but nothing once a DEK is cached. | Every decrypt of every value is an entry in Vault's audit log. |
+
+The same in both: the app's Vault token decrypts anything while it is valid, and an attacker with Vault and the
+database gets everything.
+
+**When to pick each.**
+
+- **B (direct Transit)** for small values (card numbers, national IDs, API secrets) at a moderate request rate,
+  when you want the simplest app with no crypto code and no key material in its memory, rotation that really
+  re-encrypts the data, and an audit entry for every decrypt. For card numbers, B (or Vault's tokenization) is a
+  reasonable choice.
+- **A (envelope)** for large values or high volume (files, documents, logs, whole records), for high throughput
+  or tight latency, to ride out outages of the key service, and for cost. Cloud KMS charges per request and has
+  rate quotas, and its 4 KB limit makes envelope encryption the only option for anything bigger. That is why the
+  AWS SDKs, S3 and EBS all encrypt this way.
+
 **W2**
 
 **W3**
