@@ -1,0 +1,69 @@
+# Bonus B1: who may open a connection to Postgres and to Vault.
+#
+#   kubectl apply -f tools/networkpolicies.yaml
+#   kubectl delete -f tools/networkpolicies.yaml      # to remove them again
+#
+# A pod selected by a NetworkPolicy with policyTypes [Ingress] accepts only the traffic that some policy allows.
+# These policies restrict ingress only. Egress (DNS, Vault's TokenReview calls to the Kubernetes API) is not
+# touched. Probes are unaffected: Postgres and Vault both use exec probes, not network ones.
+#
+# k3s enforces NetworkPolicy with no extra CNI (see ANSWERS.md, B1).
+---
+# Postgres: only the app and the rewrap job, on 5432.
+# (`kubectl exec ledgerly-postgres-0 -- psql` still works: it runs inside the pod, not over the network.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-allow-app-and-rewrap
+  namespace: ledgerly
+spec:
+  podSelector:
+    matchLabels:
+      app: ledgerly-postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:              # no namespaceSelector: pods in this namespace only
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [ledgerly-app, ledgerly-rewrap]
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Vault: the app's API calls on 8200 (and the rewrap job's, which needs Vault too),
+# plus Vault-to-Vault traffic (8200 for request forwarding, 8201 for Raft) so the cluster still works with HA.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vault-allow-ledgerly-app
+  namespace: vault
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vault
+      component: server
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:        # both selectors in ONE element: the pod must match both
+            matchLabels:
+              kubernetes.io/metadata.name: ledgerly
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [ledgerly-app, ledgerly-rewrap]
+      ports:
+        - protocol: TCP
+          port: 8200
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vault
+      ports:
+        - protocol: TCP
+          port: 8200
+        - protocol: TCP
+          port: 8201

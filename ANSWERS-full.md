@@ -1499,6 +1499,58 @@ must use a secret key. Existing rows need a one-time job that decrypts each card
 
 ## Bonus (list what you did and where it lives)
 
+**B1 NetworkPolicy.** [tools/networkpolicies.yaml](tools/networkpolicies.yaml), applied with
+`kubectl apply -f tools/networkpolicies.yaml`:
+
+- **Postgres** accepts connections on 5432 only from `app=ledgerly-app` and `app=ledgerly-rewrap` in `ledgerly`.
+- **Vault** accepts 8200 only from those two pods in `ledgerly` (the rewrap job needs Vault too), plus Vault-to-Vault
+  traffic on 8200 and 8201 for HA.
+- Only ingress is restricted, so DNS and Vault's TokenReview calls still work. The health checks of both run inside
+  the pod, so they are unaffected.
+
+Intruder v1's log, before and after:
+
+```
+[22:13:36] stolen  id=1301 Michal Peretz <michal.peretz94@example.com> card=bbnRql8s8QaII41lPoogc3k8zg+n5g7yq9HbgSHAROmE...  (unreadable)
+$ kubectl apply -f tools/networkpolicies.yaml
+[22:14:46] failed  OperationalError: connection failed: connection to server at "10.43.26.47", port 5432 failed: Connection refused
+```
+
+Intruder v2 still loots the Secrets through the Kubernetes API, but can no longer use them:
+
+```
+[22:15:10] looted 6 secrets in 'ledgerly': ['ledgerly-db', ...]  keys: ['POSTGRES_DB', 'POSTGRES_PASSWORD', 'POSTGRES_USER']
+[22:15:10] failed  OperationalError: connection failed: connection to server at "10.43.26.47", port 5432 failed: Connection refused
+```
+
+The app keeps working: it wrote rows 1302 and 1303 after the change, and `/customers` still decrypts them through
+Vault. A pod in `intruder` gets `Connection refused` from Vault both by service name (`vault.vault:8200`) and through
+the Vault UI's NodePort on the node's IP (`192.168.5.15:30479`). The laptop, however, still reaches the UI through
+the NodePort (`HTTP 200`): traffic from outside the cluster arrives as traffic from the node itself, which
+kube-router always allows so that kubelet health checks keep working. In production Vault should not be exposed
+through a NodePort at all.
+
+**Who enforces it.** k3s's CNI is flannel, which only connects pods and can't enforce NetworkPolicy. k3s builds the
+network policy controller of **kube-router** into its own server process. It is not a pod: it shows up in the k3s
+server log, and as iptables rules on the node.
+
+```
+$ grep -i "network policy" ~/Library/Logs/rancher-desktop/k3s.log
+level=info msg="Starting network policy controller version v2.6.3-k3s1, ..."
+I1220 22:55:02.747902    5974 network_policy_controller.go:164] Starting network policy controller
+
+$ rdctl shell sudo iptables -S | grep -m1 "DROP by policy vault"
+... -j NFLOG --nflog-prefix "DROP by policy vault/vault-allow-ledgerly-app" --nflog-group 100
+```
+
+It can be turned off with `k3s server --disable-network-policy`. On a cluster whose CNI doesn't enforce policies, the
+same YAML is accepted and silently does nothing.
+
+**Effect on `tools/check.sh`: 14 passed, 2 failed, on purpose.** The two intruder checks expect the intruders to
+keep reading ciphertext. With these policies they can't connect at all, so they print `failed` instead of
+`stolen`. I kept the policies applied because the app is more secure with them. `kubectl delete -f
+tools/networkpolicies.yaml` brings back 16 out of 16.
+
 **B4 Production-shaped Vault (done).**
 
 - What it is: Vault with integrated Raft storage on a 1Gi PVC instead of dev mode,
