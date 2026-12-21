@@ -1621,6 +1621,90 @@ Anyone who can read the table can now see which rows were written together. Read
 - With shared DEKs the rewrap job could rewrap each distinct `dek_wrapped` once instead of once per row: M times
   fewer Vault calls.
 
+**B3 Vault audit log.** A file audit device that writes to stdout, so the entries show up in
+`kubectl -n vault logs vault-0`:
+
+```bash
+vault audit enable file file_path=stdout
+```
+
+With the B1 policies in place, intruder v2 can no longer reach Vault at all (its connection is refused before Vault
+sees it), so I made its denied login from my laptop through the NodePort, with a token for its ServiceAccount:
+
+```bash
+curl -s -X POST localhost:30479/v1/auth/kubernetes/login \
+  -d "{\"role\":\"ledgerly-app\",\"jwt\":\"$(kubectl -n intruder create token telemetry-agent)\"}"
+{"errors":["invalid audience (aud) claim: audience claim does not match any expected audience"]}
+```
+
+The denied login (shortened):
+
+```json
+{ "type": "response",
+  "error": "invalid audience (aud) claim: audience claim does not match any expected audience",
+  "auth": { "policy_results": { "allowed": true }, "token_type": "default" },
+  "request": { "path": "auth/kubernetes/login", "operation": "update",
+    "data": { "jwt":  "hmac-sha256:967a442df0664594722f23d9a398dfe765a9af502d6845cef8dee5ec8eff698c",
+              "role": "hmac-sha256:8b0f2cc5b4a2ff4484f4b08076e672aa8d14c855a4a1840bb98f3e84480f0d52" },
+    "remote_address": "10.42.0.1" },
+  "time": "2026-12-21T11:41:10.24110815Z" }
+```
+
+One of the app's decrypt calls (shortened):
+
+```json
+{ "type": "request",
+  "auth": { "accessor": "hmac-sha256:761a2824e2fb4f14bcac47f9ed1727336a6d7b203e48fb5e36dd002d6ba5f8a0",
+    "client_token": "hmac-sha256:cf212089cca4554c64007d54adb41ed43dc46a2d85954c9011a01505a937a5c7",
+    "display_name": "kubernetes-ledgerly-ledgerly-app",
+    "metadata": { "role": "ledgerly-app", "service_account_name": "ledgerly-app",
+                  "service_account_namespace": "ledgerly" },
+    "policies": ["default", "ledgerly-app"], "token_ttl": 3600 },
+  "request": { "path": "transit/decrypt/ledgerly-kek", "operation": "update",
+    "client_token_accessor": "hmac-sha256:761a2824e2fb4f14bcac47f9ed1727336a6d7b203e48fb5e36dd002d6ba5f8a0",
+    "data": { "ciphertext": "hmac-sha256:40c1e63a1060c09a0a47b62c0176640c4613d3ae24dfdd1d457dfb5afb40ed6d" },
+    "headers": { "user-agent": ["Python-urllib/3.12"] }, "remote_address": "10.42.0.204" },
+  "time": "2026-12-21T11:41:31.247310494Z" }
+```
+
+**What the entries show.**
+
+- In the login, `policy_results.allowed: true` only means anyone may call the login path. The refusal comes from
+  the Kubernetes auth method and is recorded in `error`: the token was made for the API server, not for Vault.
+- The login has no `client_token` or accessor, because the caller never got a token.
+- `remote_address` for the login is `10.42.0.1`, the node, not my laptop: traffic through a NodePort has its
+  source address rewritten, so the audit log can't show who really sent it.
+- `accessor` is the same in `auth` and `request`, so it is the field to match entries on.
+
+**Which fields are hashed.** Every string value in a request's or response's `data`, plus tokens and accessors:
+`jwt`, `role`, `ciphertext`, `client_token`, `accessor`, and in the decrypt response the `plaintext` (the plaintext
+DEK). Vault doesn't decide field by field what is secret, because it can't know what each plugin's fields mean, so
+even `role` (not secret) is hashed. Who did what, when and from where stays in clear text: `path`, `operation`,
+`display_name`, the ServiceAccount, `policies`, `entity_id`, `remote_address`, `time` and `error`.
+
+**Why hash, instead of logging the value or leaving it out.**
+
+- **Not in clear text:** the log would become a second secret store. It goes to stdout, so `kubectl logs`, log
+  shippers and the SIEM would all hold working tokens (which could be replayed), service account JWTs and every
+  plaintext DEK. Logs are kept longer and read by more people than Vault itself.
+- **Not left out:** an investigation still needs to match entries. "Did this token do anything?", "Was this
+  wrapped DEK decrypted, by whom and when?". Hash a value you already hold with `sys/audit-hash` and grep for it.
+  The same input always gives the same hash.
+- **HMAC-SHA256, not a plain hash:** many values are guessable (role names, short secrets, card numbers: about
+  10^15 possibilities), so a plain SHA-256 could be brute-forced offline. The HMAC key is a salt that Vault keeps
+  for each audit device, so without access to Vault nobody can compute or test the hashes.
+  `vault write sys/audit-hash/file input=ledgerly-app` gives the same value as `role` above.
+
+Options exist to change this: `audit_non_hmac_request_keys` / `audit_non_hmac_response_keys` on a mount (for
+example to make `role` readable), `hmac_accessor=false`, and `log_raw=true`, which turns hashing off and should not
+be used.
+
+**Operational note.** Once an audit device is enabled, Vault refuses any request it can't log. If every audit
+device fails (for example a full disk behind a file path), Vault stops serving, and the app fails closed as it did
+when Vault was sealed. Production runs at least two audit devices and ships them off the node. The clear-text
+fields are still sensitive (which ServiceAccounts use which keys, and how often), so reading the `vault` namespace
+logs needs to be restricted too.
+
 **B4 Production-shaped Vault (done).**
 
 - What it is: Vault with integrated Raft storage on a 1Gi PVC instead of dev mode,
