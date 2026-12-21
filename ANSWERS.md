@@ -509,6 +509,76 @@ keep reading ciphertext. With these policies they can't connect at all, so they 
 `stolen`. I kept the policies applied because the app is more secure with them. `kubectl delete -f
 tools/networkpolicies.yaml` brings back 16 out of 16.
 
+**B2 DEK caching.** The app's own writes can reuse one DEK until either limit is reached: N seconds or M rows,
+whichever comes first.
+
+- **Code:** `DekCache` in [chart/ledgerly/files/app.py](chart/ledgerly/files/app.py), set with
+  `encryption.dekCache.seconds` and `encryption.dekCache.maxRows` in
+  [chart/ledgerly/values.yaml](chart/ledgerly/values.yaml). Both are 0 by default, which means off, so the app
+  behaves as before.
+- **Thread-safe:** the background writer and `POST /customers` write at the same time, so the cache is locked.
+- **On time:** a background thread forgets an expired DEK after N seconds, not only at the next write.
+- **Not used by `reencrypt` or `rekey`:** they always get a fresh DEK per row, so rows re-keyed after a compromise
+  never share a key.
+- **`/stats`** shows the cache settings under `dek_cache`.
+
+Turned on with:
+
+```bash
+helm upgrade ledgerly ./chart/ledgerly -n ledgerly --set encryption.mode=envelope \
+  --set encryption.dekCache.seconds=30 --set encryption.dekCache.maxRows=10
+[11:21:25] DEK cache on: one DEK for up to 10 rows or 30s
+```
+
+Vault calls for 50 quick writes (`POST /customers` in a loop), from `/stats`:
+
+| | `datakey` before | `datakey` after | Calls for 50 rows |
+|---|---|---|---|
+| No cache | 73 | 123 | 50 |
+| Cache: 10 rows or 30 s | 2 | 7 | 5 |
+
+Ten rows share each wrapped DEK, and every `card_number` is still different (a fresh random nonce per value).
+`/customers?limit=50` had 0 errors.
+
+```
+1474  vault:v2:EKXcyttLnw8kRKXbac3  iFO7oMMWKTFr
+1473  vault:v2:y6eIKMX7OEfN4+3igw6  7/y0LzmkH9iK
+1472  vault:v2:y6eIKMX7OEfN4+3igw6  4WrIjNoIxerw
+ ...                                            (1471 to 1465: the same wrapped DEK)
+1464  vault:v2:y6eIKMX7OEfN4+3igw6  B74lXc4fnGfT
+1463  vault:v2:m0h1OhZtCsACBZF3tTe  yLf0BSD/0kvO
+```
+
+At one background write per 60 s, a 30-second limit means every background write still gets a new DEK: the new
+pod had already made 2 `datakey` calls for its first 2 rows. The cache only pays off when writes come faster than
+the time limit. At low traffic the time limit decides how often a new DEK is fetched; at high traffic the row limit
+does.
+
+**What changes in the table.** Up to M rows share the same `dek_wrapped`, while `card_number` stays unique.
+Anyone who can read the table can now see which rows were written together. Reads don't change: one
+`transit/decrypt` per row.
+
+**What changes in the blast radius of one DEK.**
+
+- A leaked DEK opens up to M rows instead of one.
+- The plaintext DEK stays in memory for up to N seconds instead of milliseconds, so a memory dump of the app always
+  finds the current one.
+- A DEK stolen from the cache also opens the rows written after the theft, until it expires. Without a cache, a
+  stolen DEK opens only rows that already exist.
+
+**Effect on rotation.**
+
+- **KEK rotation (Part 4).** A cached DEK keeps the KEK version it was wrapped with, so for up to N seconds after a
+  rotation the app still writes rows wrapped by the old version. If the rewrap job ran in that window and
+  `min_decryption_version` were then raised, those rows would fail with "too old". That is recoverable by lowering it
+  again, as in Q4.3. Wait at least N seconds after rotating before running the rewrap, and check that no row is
+  still on the old version before retiring it (Q4.4).
+- **A compromised DEK (4.4).** Rekey every row whose `dek_wrapped` appears in the window
+  (`WHERE dek_wrapped IN (SELECT dek_wrapped FROM customers WHERE created_at > ...)`), not only the time range,
+  because a shared DEK also covers rows just outside it. Restart the app pod as well, so that it drops the cached DEK.
+- With shared DEKs the rewrap job could rewrap each distinct `dek_wrapped` once instead of once per row: M times
+  fewer Vault calls.
+
 **B4 Production-shaped Vault.** Raft storage on a PVC
 ([platform/vault-values-raft.yaml](platform/vault-values-raft.yaml)), initialised by hand and unsealed with
 [vault/unseal.sh](vault/unseal.sh) after every restart. All of Part 3 was done against it.

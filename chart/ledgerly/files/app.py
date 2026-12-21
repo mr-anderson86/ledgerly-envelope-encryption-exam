@@ -13,6 +13,10 @@ The card number is the sensitive field. How it is protected depends on ENCRYPTIO
 Every row records how it was written (column "enc"), so rows from earlier stages stay
 readable as long as their key is still available.
 
+DEK caching (bonus B2): with DEK_CACHE_SECONDS and DEK_CACHE_MAX_ROWS both > 0, the service's own
+writes reuse one DEK until either limit is reached, so fewer transit/datakey calls. Off by default.
+The batch jobs (reencrypt, rekey) always use a fresh DEK per row.
+
 Usage:
   python app.py serve        HTTP API on :8080 plus the background writer (default)
   python app.py reencrypt    rewrite every row that is not in the current mode
@@ -41,6 +45,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 MODE = os.environ.get("ENCRYPTION_MODE", "none")
 WRITE_INTERVAL = float(os.environ.get("WRITE_INTERVAL_SECONDS", "5"))
 PORT = int(os.environ.get("PORT", "8080"))
+DEK_CACHE_SECONDS = float(os.environ.get("DEK_CACHE_SECONDS", "0"))
+DEK_CACHE_MAX_ROWS = int(os.environ.get("DEK_CACHE_MAX_ROWS", "0"))
 
 DB = dict(
     host=os.environ.get("DB_HOST", "ledgerly-postgres"),
@@ -179,6 +185,47 @@ class Vault:
         return self._call(f"{self.mount}/rewrap/{self.key}", {"ciphertext": wrapped})["data"]["ciphertext"]
 
 
+class DekCache:
+    """Bonus B2: reuse one DEK for up to max_rows rows or max_age seconds, whichever comes first
+    (what the AWS Encryption SDK calls a caching CMM). Both limits must be > 0, or caching is off.
+
+    Trade-off: 1 transit/datakey call per max_rows writes instead of 1 per write, but one leaked DEK
+    now opens up to max_rows rows, and the plaintext DEK stays in this process's memory for up to
+    max_age seconds instead of milliseconds. Only the HTTP service's writes use it."""
+
+    def __init__(self, max_age, max_rows):
+        self.max_age, self.max_rows = max_age, max_rows
+        self._lock = threading.Lock()  # the writer thread and POST /customers write at the same time
+        self._dek = self._wrapped = None
+        self._born, self._used = 0.0, 0
+
+    def enabled(self):
+        return self.max_age > 0 and self.max_rows > 0
+
+    def _expired(self):
+        return time.monotonic() - self._born >= self.max_age
+
+    def get(self):
+        """Returns (plaintext DEK, wrapped DEK) to encrypt one more row with."""
+        with self._lock:
+            if self._dek is None or self._used >= self.max_rows or self._expired():
+                self._dek, self._wrapped = vault().new_dek()
+                self._born, self._used = time.monotonic(), 0
+            self._used += 1
+            return self._dek, self._wrapped
+
+    def drop_expired_forever(self):
+        """Background thread: forget an expired DEK on time, not only at the next write.
+        (Python can't wipe the bytes; this drops the last reference so they can be reused.)"""
+        while True:
+            time.sleep(1)
+            with self._lock:
+                if self._dek is not None and self._expired():
+                    self._dek = self._wrapped = None
+
+
+DEK_CACHE = DekCache(DEK_CACHE_SECONDS, DEK_CACHE_MAX_ROWS)
+
 _vault = None
 
 
@@ -195,16 +242,19 @@ def key_version(wrapped):
 
 # ---------------------------------------------------------------- encrypt / decrypt a card
 
-def encrypt_card(card, mode=None):
-    """Returns (stored card_number, enc, dek_wrapped)."""
+def encrypt_card(card, mode=None, cache=False):
+    """Returns (stored card_number, enc, dek_wrapped). cache=True lets envelope mode reuse a cached DEK."""
     mode = mode or MODE
     if mode == "none":
         return card, "none", None
     if mode == "static":
         return seal(static_key(), card), "static", None
     if mode == "envelope":
-        dek, wrapped = vault().new_dek()
-        stored = seal(dek, card)
+        if cache and DEK_CACHE.enabled():
+            dek, wrapped = DEK_CACHE.get()  # the cache keeps its own reference until a limit is hit
+        else:
+            dek, wrapped = vault().new_dek()
+        stored = seal(dek, card)  # still a fresh random nonce per value, also under a shared DEK
         del dek  # drop our reference right away; the plaintext DEK is never stored or logged
         return stored, "envelope", wrapped
     raise RuntimeError(f"unknown ENCRYPTION_MODE '{mode}'")
@@ -231,7 +281,7 @@ def fake_customer():
 
 def insert_customer():
     name, email, card = fake_customer()
-    stored, enc, wrapped = encrypt_card(card)
+    stored, enc, wrapped = encrypt_card(card, cache=True)
     with db() as conn:
         row = conn.execute(
             "INSERT INTO customers (name, email, card_number, enc, dek_wrapped) "
@@ -269,7 +319,9 @@ def stats():
             "SELECT split_part(dek_wrapped, ':', 2), count(*) FROM customers "
             "WHERE enc = 'envelope' GROUP BY 1").fetchall())
     return {"mode": MODE, "rows": sum(by_enc.values()), "by_enc": by_enc,
-            "by_kek_version": by_ver, "vault_calls_since_start": vault().calls if _vault else {}}
+            "by_kek_version": by_ver, "vault_calls_since_start": vault().calls if _vault else {},
+            "dek_cache": ({"max_age_seconds": DEK_CACHE.max_age, "max_rows": DEK_CACHE.max_rows}
+                          if DEK_CACHE.enabled() else "off")}
 
 
 # ---------------------------------------------------------------- batch jobs
@@ -425,6 +477,9 @@ def main():
     if cmd != "serve":
         sys.exit(__doc__)
     log(f"ledgerly starting: mode={MODE}, writing one customer every {WRITE_INTERVAL:g}s, port {PORT}")
+    if MODE == "envelope" and DEK_CACHE.enabled():
+        log(f"DEK cache on: one DEK for up to {DEK_CACHE.max_rows} rows or {DEK_CACHE.max_age:g}s")
+        threading.Thread(target=DEK_CACHE.drop_expired_forever, daemon=True).start()
     if WRITE_INTERVAL > 0:
         threading.Thread(target=writer, daemon=True).start()
     ThreadingHTTPServer(("", PORT), Handler).serve_forever()

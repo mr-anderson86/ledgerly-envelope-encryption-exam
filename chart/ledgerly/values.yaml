@@ -45,6 +45,12 @@ encryption:
     transitKey: ledgerly-kek     # the KEK; it never leaves Vault
     audience: vault              # audience of the projected ServiceAccount token sent to Vault
 
+  # Bonus B2: envelope mode only. Reuse one DEK for the app's own writes until either limit is reached.
+  # Both must be > 0 to turn it on. Fewer Vault calls, but one leaked DEK opens up to maxRows rows.
+  dekCache:
+    seconds: 0
+    maxRows: 0
+
 resources:
   requests: { cpu: 10m, memory: 64Mi }
   limits: { memory: 256Mi }

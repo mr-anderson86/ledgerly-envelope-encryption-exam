@@ -80,6 +80,10 @@ spec:
               value: {{ $v.transitKey | quote }}
             - name: VAULT_JWT_PATH
               value: /var/run/secrets/vault/token
+            - name: DEK_CACHE_SECONDS
+              value: {{ .Values.encryption.dekCache.seconds | quote }}
+            - name: DEK_CACHE_MAX_ROWS
+              value: {{ .Values.encryption.dekCache.maxRows | quote }}
             {{- end }}
           ports:
             - name: http
