@@ -51,6 +51,13 @@ encryption:
     seconds: 0
     maxRows: 0
 
+  # Bonus B5: static and envelope modes. bindNewRows ties each new card's ciphertext to its row id
+  # (AES-GCM associated data), so moving it to another row fails to decrypt. Bind the older rows with
+  # "python /app/app.py bind", then set required: true to refuse any row that is not bound.
+  rowBinding:
+    bindNewRows: false
+    required: false
+
 resources:
   requests: { cpu: 10m, memory: 64Mi }
   limits: { memory: 256Mi }

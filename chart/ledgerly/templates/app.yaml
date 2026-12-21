@@ -55,6 +55,10 @@ spec:
               value: {{ $mode | quote }}
             - name: WRITE_INTERVAL_SECONDS
               value: {{ .Values.app.writeIntervalSeconds | quote }}
+            - name: BIND_TO_ROW
+              value: {{ .Values.encryption.rowBinding.bindNewRows | quote }}
+            - name: REQUIRE_ROW_BINDING
+              value: {{ .Values.encryption.rowBinding.required | quote }}
             - name: DB_HOST
               value: ledgerly-postgres
             - name: DB_NAME

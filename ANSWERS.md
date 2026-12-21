@@ -674,3 +674,90 @@ logs needs to be restricted too.
   KMS key. Whoever can use that key can unseal a copy of Vault, so its permissions and deletion need tight control.
 - **Snapshots in a real cluster:** a scheduled `vault operator raft snapshot save`, uploaded to locked storage in a
   separate account, with regular restore tests.
+
+**B5 Bind the ciphertext to its row.** Code in [chart/ledgerly/files/app.py](chart/ledgerly/files/app.py), chart
+settings `encryption.rowBinding.bindNewRows` and `encryption.rowBinding.required` (both off by default).
+
+**Does the app notice a swap today? No.** AES-GCM ran with no associated data, so a ciphertext isn't tied to the row
+it sits in. An attacker who can write to the table but can't read it can swap `card_number` and `dek_wrapped`
+between two customers: both rows still decrypt, each showing the other's card. There's no error, nothing in
+`/stats`, and the Vault audit log shows only an ordinary decrypt of a valid wrapped DEK. The attacker has to move both
+columns, because each row has its own DEK; swapping `card_number` alone works in static mode (one key for every row)
+and between rows that share a DEK under the B2 cache.
+
+**The fix.**
+
+- **What it is tied to:** the row id, with a label: AAD `customers:card_number:<id>`. The id is unique, never
+  changes, and is exactly what a swap changes. The label means a swap between two encrypted columns of the same row
+  (if one is added later) also fails.
+- **AAD in the app, not Transit `context`:** `context` only works on a key created with `derived=true`, which can't
+  be turned on for the existing `ledgerly-kek` (a new key and a rewrap of everything). AAD also protects static mode.
+- **The id is needed before the INSERT:** the app takes it from the table's sequence
+  (`nextval(pg_get_serial_sequence('customers', 'id'))`), encrypts, then inserts with that id. A failed encryption
+  only leaves a gap in the ids.
+- **Marking bound values:** they are stored as `r1:<base64>`. Not a new `enc` value, because `check.sh` needs `enc`
+  to stay `envelope`. The marker can be edited by the attacker too, but removing it doesn't help: a bound value
+  decrypted without its AAD fails the tag check.
+- **Old rows:** values without the prefix decrypt the old way. `python /app/app.py bind` binds them in place: the same
+  key, a new nonce, the AAD added, `dek_wrapped` unchanged (so it needs only `transit/decrypt`), in batches with a
+  conditional `UPDATE`. `reencrypt` and `rekey` never unbind a row.
+- **`required`** makes the app refuse any value without the prefix. The app won't start with `required` on and
+  `bindNewRows` off, because it would then refuse its own new rows.
+- `/stats` shows `row_binding` (bound and unbound row counts).
+
+**Evidence (2026-12-21).** Helper functions: `swap A B` swaps `card_number` and `dek_wrapped` between two rows in one
+SQL `UPDATE`; `show A B` prints the two rows from `/customers`.
+
+1. Two old rows, before the change: the swap goes unnoticed.
+   ```
+   {"id":1541,"card_number":"4000 0182 7819 9816","error":null}
+   {"id":1540,"card_number":"4000 3435 7936 4567","error":null}
+   UPDATE 2
+   {"id":1541,"card_number":"4000 3435 7936 4567","error":null}
+   {"id":1540,"card_number":"4000 0182 7819 9816","error":null}
+   ```
+2. `--set encryption.rowBinding.bindNewRows=true` (revision 10), two new rows, swapped, then swapped back:
+   ```
+   {"id":1545,"card_number":"4000 4693 5009 8798","error":null}
+   {"id":1544,"card_number":"4000 0857 3597 2698","error":null}
+   UPDATE 2
+   {"id":1545,"card_number":null,"error":"InvalidTag"}
+   {"id":1544,"card_number":null,"error":"InvalidTag"}
+   UPDATE 2
+   {"id":1545,"card_number":"4000 4693 5009 8798","error":null}
+   {"id":1544,"card_number":"4000 0857 3597 2698","error":null}
+   ```
+3. Binding the old rows:
+   ```
+   [12:32:02] bind: done=1542 failed=0
+   "row_binding": { "bind_new_rows": true, "required": false, "bound_rows": 1546, "unbound_rows": 0 }
+   ```
+4. Every row is bound, yet the old unbound value of row 1541 (saved in step 1, as from a backup) written onto row
+   1544 still decrypts there:
+   ```
+   {"id":1544,"card_number":"4000 0182 7819 9816","error":null}
+   {"id":1541,"card_number":"4000 0182 7819 9816","error":null}
+   ```
+5. `--set encryption.rowBinding.required=true` (revision 11): the same value is refused. Row 1544 was then restored.
+   ```
+   [12:33:17] row binding on: new cards are bound to their row id, rows that are not bound are refused
+   {"id":1544,"card_number":null,"error":"card is not bound to its row, and REQUIRE_ROW_BINDING is on"}
+   {"id":1541,"card_number":"4000 0182 7819 9816","error":null}
+   ```
+   Afterwards: 0 errors in the newest 500 rows, 1548 bound and 0 unbound, `check.sh` 14 passed and 2 failed (the
+   two B1 intruder checks, as before).
+
+**What step 4 shows.** Binding every row protects nothing while the app still accepts values without the binding. A
+new DEK in `bind` wouldn't have helped either: the old `dek_wrapped` is still wrapped by KEK v2 and unwraps fine.
+Only refusing unbound values (`required`) closes it.
+
+**It also closes the B2 gap.** Rows that share a cached DEK can no longer have their `card_number` swapped, because
+the AAD includes the id.
+
+**What it does not cover.**
+
+- Deleted rows, and an older bound value of the *same* row written back over a newer one: the AAD is the same.
+  Catching that would need a version number or a MAC over the whole table, kept outside it.
+- Swaps made before `bind` ran: binding locks in whatever pairing the row had then.
+- Renumbered ids: a migration that copies rows into a new table without keeping `id` makes every card fail to
+  decrypt. Ids must be kept as they are.

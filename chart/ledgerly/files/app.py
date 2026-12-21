@@ -17,6 +17,12 @@ DEK caching (bonus B2): with DEK_CACHE_SECONDS and DEK_CACHE_MAX_ROWS both > 0, 
 writes reuse one DEK until either limit is reached, so fewer transit/datakey calls. Off by default.
 The batch jobs (reencrypt, rekey) always use a fresh DEK per row.
 
+Row binding (bonus B5): with BIND_TO_ROW=true, a card is encrypted with AES-GCM associated data (AAD)
+"customers:card_number:<id>", and stored as "r1:<base64>". Moving the encrypted card (and its wrapped DEK)
+to another row then fails the GCM tag check. Rows without the "r1:" prefix are older and decrypt without
+AAD, so they can still be swapped. "bind" binds them, and REQUIRE_ROW_BINDING=true then refuses any
+row that is not bound. The prefix can't be used to downgrade a bound row: without the AAD its tag fails.
+
 Usage:
   python app.py serve        HTTP API on :8080 plus the background writer (default)
   python app.py reencrypt    rewrite every row that is not in the current mode
@@ -24,6 +30,8 @@ Usage:
                              (needs only transit/rewrap in Vault, never sees a DEK)
   python app.py rekey A B    give envelope rows with id A..B a brand-new DEK: decrypt with the old
                              DEK, encrypt again with a fresh one (needs datakey and decrypt)
+  python app.py bind         bind every row that is not bound yet to its id (same key, new nonce,
+                             AAD added; needs decrypt only)
 
 Dependencies: psycopg 3 and cryptography (installed by the pod's init container).
 """
@@ -47,6 +55,9 @@ WRITE_INTERVAL = float(os.environ.get("WRITE_INTERVAL_SECONDS", "5"))
 PORT = int(os.environ.get("PORT", "8080"))
 DEK_CACHE_SECONDS = float(os.environ.get("DEK_CACHE_SECONDS", "0"))
 DEK_CACHE_MAX_ROWS = int(os.environ.get("DEK_CACHE_MAX_ROWS", "0"))
+BIND_TO_ROW = os.environ.get("BIND_TO_ROW", "false").lower() == "true"
+REQUIRE_ROW_BINDING = os.environ.get("REQUIRE_ROW_BINDING", "false").lower() == "true"
+BOUND_PREFIX = "r1:"  # base64 never contains ':', so this can't be confused with an unbound value
 
 DB = dict(
     host=os.environ.get("DB_HOST", "ledgerly-postgres"),
@@ -97,15 +108,21 @@ def wait_for_db():
 
 # ---------------------------------------------------------------- crypto primitives
 
-def seal(key: bytes, plaintext: str) -> str:
-    """AES-256-GCM with a random 96-bit nonce. Output: base64(nonce || ciphertext || tag)."""
+def seal(key: bytes, plaintext: str, aad: bytes = None) -> str:
+    """AES-256-GCM with a random 96-bit nonce. Output: base64(nonce || ciphertext || tag).
+    aad (associated data) is not stored, but the tag covers it: decrypting needs the same aad."""
     nonce = os.urandom(12)
-    return base64.b64encode(nonce + AESGCM(key).encrypt(nonce, plaintext.encode(), None)).decode()
+    return base64.b64encode(nonce + AESGCM(key).encrypt(nonce, plaintext.encode(), aad)).decode()
 
 
-def unseal(key: bytes, blob: str) -> str:
+def unseal(key: bytes, blob: str, aad: bytes = None) -> str:
     raw = base64.b64decode(blob)
-    return AESGCM(key).decrypt(raw[:12], raw[12:], None).decode()
+    return AESGCM(key).decrypt(raw[:12], raw[12:], aad).decode()
+
+
+def row_aad(row_id) -> bytes:
+    """Bonus B5: what a bound card is tied to. The label keeps it from matching another column's AAD."""
+    return f"customers:card_number:{int(row_id)}".encode()
 
 
 def static_key() -> bytes:
@@ -242,32 +259,45 @@ def key_version(wrapped):
 
 # ---------------------------------------------------------------- encrypt / decrypt a card
 
-def encrypt_card(card, mode=None, cache=False):
-    """Returns (stored card_number, enc, dek_wrapped). cache=True lets envelope mode reuse a cached DEK."""
+def encrypt_card(card, mode=None, cache=False, row_id=None):
+    """Returns (stored card_number, enc, dek_wrapped). cache=True lets envelope mode reuse a cached DEK.
+    With row_id, the ciphertext is bound to that row (bonus B5) and stored with the "r1:" prefix."""
     mode = mode or MODE
     if mode == "none":
         return card, "none", None
+    aad = row_aad(row_id) if row_id is not None else None
+    prefix = BOUND_PREFIX if aad else ""
     if mode == "static":
-        return seal(static_key(), card), "static", None
+        return prefix + seal(static_key(), card, aad), "static", None
     if mode == "envelope":
         if cache and DEK_CACHE.enabled():
             dek, wrapped = DEK_CACHE.get()  # the cache keeps its own reference until a limit is hit
         else:
             dek, wrapped = vault().new_dek()
-        stored = seal(dek, card)  # still a fresh random nonce per value, also under a shared DEK
+        stored = prefix + seal(dek, card, aad)  # still a fresh random nonce per value, also under a shared DEK
         del dek  # drop our reference right away; the plaintext DEK is never stored or logged
         return stored, "envelope", wrapped
     raise RuntimeError(f"unknown ENCRYPTION_MODE '{mode}'")
 
 
-def decrypt_card(stored, enc, wrapped):
+def card_key(enc, wrapped):
+    """The key a stored card was encrypted with: the static key, or the row's DEK unwrapped by Vault."""
+    if enc == "static":
+        return static_key()
+    if enc == "envelope":
+        return vault().unwrap(wrapped)
+    raise RuntimeError(f"unknown enc '{enc}'")
+
+
+def decrypt_card(stored, enc, wrapped, row_id):
+    """row_id is the id of the row the value was read from. A bound value only decrypts there."""
     if enc == "none":
         return stored
-    if enc == "static":
-        return unseal(static_key(), stored)
-    if enc == "envelope":
-        return unseal(vault().unwrap(wrapped), stored)
-    raise RuntimeError(f"unknown enc '{enc}'")
+    if stored.startswith(BOUND_PREFIX):
+        return unseal(card_key(enc, wrapped), stored[len(BOUND_PREFIX):], row_aad(row_id))
+    if REQUIRE_ROW_BINDING:
+        raise RuntimeError("card is not bound to its row, and REQUIRE_ROW_BINDING is on")
+    return unseal(card_key(enc, wrapped), stored)
 
 
 # ---------------------------------------------------------------- data
@@ -281,14 +311,24 @@ def fake_customer():
 
 def insert_customer():
     name, email, card = fake_customer()
-    stored, enc, wrapped = encrypt_card(card, cache=True)
     with db() as conn:
-        row = conn.execute(
-            "INSERT INTO customers (name, email, card_number, enc, dek_wrapped) "
-            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
-            (name, email, stored, enc, wrapped)).fetchone()
-    log(f"wrote customer id={row[0]} enc={enc}" + (f" kek={key_version(wrapped)}" if wrapped else ""))
-    return row[0]
+        if BIND_TO_ROW and MODE != "none":
+            # The AAD needs the id before the INSERT, so take it from the table's sequence first.
+            # A failed encryption only leaves a gap in the ids.
+            id_ = conn.execute("SELECT nextval(pg_get_serial_sequence('customers', 'id'))").fetchone()[0]
+            stored, enc, wrapped = encrypt_card(card, cache=True, row_id=id_)
+            conn.execute(
+                "INSERT INTO customers (id, name, email, card_number, enc, dek_wrapped) "
+                "VALUES (%s, %s, %s, %s, %s, %s)", (id_, name, email, stored, enc, wrapped))
+        else:
+            stored, enc, wrapped = encrypt_card(card, cache=True)
+            id_ = conn.execute(
+                "INSERT INTO customers (name, email, card_number, enc, dek_wrapped) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (name, email, stored, enc, wrapped)).fetchone()[0]
+    log(f"wrote customer id={id_} enc={enc}" + (f" kek={key_version(wrapped)}" if wrapped else "")
+        + (" bound" if stored.startswith(BOUND_PREFIX) else ""))
+    return id_
 
 
 def list_customers(limit, raw=False):
@@ -305,9 +345,9 @@ def list_customers(limit, raw=False):
         else:
             item["kek_version"] = key_version(wrapped)
             try:
-                item["card_number"] = decrypt_card(stored, enc, wrapped)
+                item["card_number"] = decrypt_card(stored, enc, wrapped, id_)
             except Exception as e:  # show the reason instead of failing the whole page
-                item["card_number"], item["error"] = None, str(e)
+                item["card_number"], item["error"] = None, str(e) or type(e).__name__  # InvalidTag has no message
         out.append(item)
     return out
 
@@ -318,10 +358,15 @@ def stats():
         by_ver = dict(conn.execute(
             "SELECT split_part(dek_wrapped, ':', 2), count(*) FROM customers "
             "WHERE enc = 'envelope' GROUP BY 1").fetchall())
+        bound, unbound = conn.execute(
+            "SELECT count(*) FILTER (WHERE card_number LIKE %s), count(*) FILTER (WHERE card_number NOT LIKE %s) "
+            "FROM customers WHERE enc <> 'none'", (BOUND_PREFIX + "%", BOUND_PREFIX + "%")).fetchone()
     return {"mode": MODE, "rows": sum(by_enc.values()), "by_enc": by_enc,
             "by_kek_version": by_ver, "vault_calls_since_start": vault().calls if _vault else {},
             "dek_cache": ({"max_age_seconds": DEK_CACHE.max_age, "max_rows": DEK_CACHE.max_rows}
-                          if DEK_CACHE.enabled() else "off")}
+                          if DEK_CACHE.enabled() else "off"),
+            "row_binding": {"bind_new_rows": BIND_TO_ROW, "required": REQUIRE_ROW_BINDING,
+                            "bound_rows": bound, "unbound_rows": unbound}}
 
 
 # ---------------------------------------------------------------- batch jobs
@@ -338,7 +383,8 @@ def reencrypt():
             with db() as conn:
                 stored, enc, wrapped = conn.execute(
                     "SELECT card_number, enc, dek_wrapped FROM customers WHERE id = %s", (id_,)).fetchone()
-                new = encrypt_card(decrypt_card(stored, enc, wrapped))
+                keep_bound = BIND_TO_ROW or stored.startswith(BOUND_PREFIX)  # never unbind a bound row
+                new = encrypt_card(decrypt_card(stored, enc, wrapped, id_), row_id=id_ if keep_bound else None)
                 conn.execute("UPDATE customers SET card_number = %s, enc = %s, dek_wrapped = %s WHERE id = %s",
                              (*new, id_))
             done += 1
@@ -393,7 +439,10 @@ def rekey(from_id, to_id):
             with db() as conn:
                 stored, wrapped = conn.execute(
                     "SELECT card_number, dek_wrapped FROM customers WHERE id = %s", (id_,)).fetchone()
-                new_stored, _, new_wrapped = encrypt_card(decrypt_card(stored, "envelope", wrapped), "envelope")
+                card = decrypt_card(stored, "envelope", wrapped, id_)
+                # keep a bound row bound (and bind it if the app binds new rows)
+                keep_bound = BIND_TO_ROW or stored.startswith(BOUND_PREFIX)
+                new_stored, _, new_wrapped = encrypt_card(card, "envelope", row_id=id_ if keep_bound else None)
                 conn.execute("UPDATE customers SET card_number = %s, dek_wrapped = %s WHERE id = %s AND dek_wrapped = %s",
                              (new_stored, new_wrapped, id_, wrapped))
             done += 1
@@ -401,6 +450,40 @@ def rekey(from_id, to_id):
             failed += 1
             log(f"rekey: id={id_} failed: {e}")
     log(f"rekey: done={done} failed={failed}")
+    return failed == 0
+
+
+def bind():
+    """Bonus B5: binds every encrypted row that is not bound yet to its own id.
+
+    Same key (the row's DEK, or the static key), a new nonce, and the row's AAD; dek_wrapped is unchanged,
+    so it needs transit/decrypt only, no new DEK. This locks in the pairing the row has now: a swap made
+    before this runs can't be detected, it becomes permanent."""
+    done = failed = 0
+    last_id, batch = 0, int(os.environ.get("BIND_BATCH", "100"))
+    while True:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT id, card_number, enc, dek_wrapped FROM customers "
+                "WHERE enc <> 'none' AND card_number NOT LIKE %s AND id > %s ORDER BY id LIMIT %s",
+                (BOUND_PREFIX + "%", last_id, batch)).fetchall()
+        if not rows:
+            break
+        for id_, stored, enc, wrapped in rows:
+            try:
+                key = card_key(enc, wrapped)
+                new = BOUND_PREFIX + seal(key, unseal(key, stored), row_aad(id_))
+                del key
+                with db() as conn:  # only if nobody changed the row in the meantime
+                    conn.execute("UPDATE customers SET card_number = %s WHERE id = %s AND card_number = %s",
+                                 (new, id_, stored))
+                done += 1
+            except Exception as e:
+                failed += 1
+                log(f"bind: id={id_} failed: {e}")
+            last_id = id_
+        log(f"bind: progress done={done} failed={failed} last_id={last_id}")
+    log(f"bind: done={done} failed={failed}")
     return failed == 0
 
 
@@ -465,7 +548,11 @@ def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if MODE not in ("none", "static", "envelope"):
         sys.exit(f"ENCRYPTION_MODE must be none, static or envelope, not '{MODE}'")
+    if REQUIRE_ROW_BINDING and not BIND_TO_ROW:
+        sys.exit("REQUIRE_ROW_BINDING=true needs BIND_TO_ROW=true, or the app would refuse its own new rows")
     wait_for_db()
+    if cmd == "bind":
+        sys.exit(0 if bind() else 1)
     if cmd == "reencrypt":
         sys.exit(0 if reencrypt() else 1)
     if cmd == "rewrap":
@@ -480,6 +567,9 @@ def main():
     if MODE == "envelope" and DEK_CACHE.enabled():
         log(f"DEK cache on: one DEK for up to {DEK_CACHE.max_rows} rows or {DEK_CACHE.max_age:g}s")
         threading.Thread(target=DEK_CACHE.drop_expired_forever, daemon=True).start()
+    if BIND_TO_ROW and MODE != "none":
+        log("row binding on: new cards are bound to their row id"
+            + (", rows that are not bound are refused" if REQUIRE_ROW_BINDING else ""))
     if WRITE_INTERVAL > 0:
         threading.Thread(target=writer, daemon=True).start()
     ThreadingHTTPServer(("", PORT), Handler).serve_forever()
